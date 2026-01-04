@@ -1,0 +1,153 @@
+import json
+import os
+import typing
+import time
+import streamlit as st
+from src.session import Session
+from src.window import Window
+from src.base import api
+from src.base import models
+
+
+def init_session() -> Session:
+    if "session" not in st.session_state:
+        data = {}
+        if os.path.exists("data.json"):
+            with open("data.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+        api_key_input = st.empty()
+        model_name_input = st.empty()
+        preset_text_input = st.empty()
+        start_button = st.empty()
+
+        data["api_key"] = api_key_input.text_input(
+            label="Enter your api key:", value=data["api_key"]
+        )
+        data["model_name"] = model_name_input.text_input(
+            label="Enter model name (default: gemini-3-pro-preview):",
+            value=data.get("model_name", "gemini-3-pro-preview"),
+        )
+        data["preset_text"] = preset_text_input.text_area(
+            label="Enter your preset text:", value=data["preset_text"], height=800
+        )
+
+        if not start_button.button("Start"):
+            return None
+        start_button.empty()
+
+        if not data.get("api_key") or not data.get("preset_text"):
+            return None
+
+        api_key_input.empty()
+        model_name_input.empty()
+        bot = models.OpenAI(
+            api_key=data["api_key"],
+            model=data["model_name"],
+        )
+        st.session_state["session"] = Session(bot=bot, nickname="Canti")
+
+        preset_text_input.empty()
+        for i in typing.cast(Session, st.session_state["session"]).process_preset(
+            data["preset_text"]
+        ):
+            st.toast(i if i else "None")
+
+        with open("data.json", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+
+    return typing.cast(Session, st.session_state["session"])
+
+
+def process_command(session: Session, command: str) -> str:
+    match command.split():
+        case ["/rege"]:
+            if len(session.history) < 2:
+                return "Chat history too short to regenerate."
+            prompt = session.history[-2].content
+            session.history = session.history[:-2]
+            st.session_state["prompt"] = prompt
+        case ["/nickname", *nickname]:
+            session.nickname = " ".join(nickname)
+            return f"Nickname changed to {session.nickname}."
+        case ["/clear"]:
+            session.history = []
+            return "Chat history cleared."
+        case ["/nmp"]:
+            for message in session.preset:
+                if message.role == api.Message.Role.ASSISTANT:
+                    message.content = "get"
+            return "Done."
+        case ["/back"]:
+            if len(session.history) < 2:
+                return "Chat history too short to go back."
+            else:
+                session.history = session.history[:-2]
+                return "Chat history back."
+        case ["/reply", *content]:
+            if len(session.history) < 2:
+                return "Chat history too short."
+            session.history[-1].content = " ".join(content)
+            return "Reply changed."
+        case ["/raw", *content]:
+            st.session_state["prompt"] = " ".join(content)
+        case _:
+            return "Command not found."
+
+
+def init_state():
+    if not st.session_state.get("running"):
+        st.session_state["running"] = False
+    if not st.session_state.get("prompt"):
+        st.session_state["prompt"] = ""
+    if not st.session_state.get("debug_info"):
+        st.session_state["debug_info"] = ""
+
+
+def main():
+    init_state()
+
+    session = init_session()
+
+    if not session:
+        return
+
+    window = Window()
+
+    window.show_history(history=session.history)
+    if st.session_state.get("debug_info"):
+        window.show_debug_info(st.session_state["debug_info"])
+        st.session_state["debug_info"] = ""
+    window.show_sidebar(preset=session.preset)
+
+    input = window.chat_input.chat_input(placeholder=f"{api.Message.Role.USER.value}:")
+    if input:
+        if input.startswith("/"):
+            st.session_state["debug_info"] = process_command(
+                session=session, command=input
+            )
+        else:
+            st.session_state["prompt"] = input
+        st.rerun()
+
+    if st.session_state.get("running"):
+        time.sleep(0.2)
+        st.session_state["running"] = False
+        st.rerun()
+
+    if not input and st.session_state.get("prompt"):
+        prompt: str = st.session_state["prompt"]
+        st.session_state["prompt"] = ""
+        window.user_message.chat_message(f"{api.Message.Role.USER.value}:").write(
+            prompt
+        )
+
+        st.session_state["running"] = True
+        try:
+            window.ai_message_stream_text.write_append(session.chat(prompt=prompt))
+        finally:
+            st.session_state["running"] = False
+
+
+if __name__ == "__main__":
+    main()
