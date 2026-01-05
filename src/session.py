@@ -88,9 +88,9 @@ class Session:
     def chat(self, prompt: str) -> typing.Iterator[str]:
         reply = ""
         try:
-            for c in smooth.smooth_generate(
-                self.send_message(message=self.join_user_send(prompt))
-            ):
+            raw_stream = self.send_message(message=self.join_user_send(prompt))
+            prefetched_stream = smooth.prefetch_stream(raw_stream)
+            for c in smooth.smooth_generate(prefetched_stream):
                 yield c
                 reply += c
         except GeneratorExit:

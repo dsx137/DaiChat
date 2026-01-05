@@ -3,10 +3,28 @@ import os
 import typing
 import time
 import streamlit as st
+from streamlit.errors import StreamlitAPIException
 from src.session import Session
 from src.window import Window
 from src.base import api
 from src.base import models
+from src.component.chat_block import process_chat_block
+
+
+if hasattr(st, "fragment"):
+    fragment = st.fragment
+else:
+    def fragment(func=None, **kwargs):
+        if func is None:
+            return lambda f: f
+        return func
+
+
+def rerun_fragment():
+    try:
+        st.rerun(scope="fragment")
+    except (TypeError, StreamlitAPIException):
+        st.rerun()
 
 
 def init_session() -> Session:
@@ -104,38 +122,42 @@ def init_state():
         st.session_state["debug_info"] = ""
 
 
-def main():
-    init_state()
+def render_sidebar(preset: typing.Iterable[api.Message]) -> None:
+    with st.sidebar.container():
+        for message in preset:
+            process_chat_block(
+                st.empty(), f"{message.role.value}:", message.content
+            )
 
-    session = init_session()
 
-    if not session:
-        return
-
+@fragment
+def chat_container(session: Session) -> None:
     window = Window()
 
     window.show_history(history=session.history)
     if st.session_state.get("debug_info"):
         window.show_debug_info(st.session_state["debug_info"])
         st.session_state["debug_info"] = ""
-    window.show_sidebar(preset=session.preset)
 
-    input = window.chat_input.chat_input(placeholder=f"{api.Message.Role.USER.value}:")
-    if input:
-        if input.startswith("/"):
+    user_input = window.chat_input.chat_input(
+        placeholder=f"{api.Message.Role.USER.value}:"
+    )
+    if user_input:
+        if user_input.startswith("/"):
             st.session_state["debug_info"] = process_command(
-                session=session, command=input
+                session=session, command=user_input
             )
+            rerun_fragment()
         else:
-            st.session_state["prompt"] = input
-        st.rerun()
+            st.session_state["prompt"] = user_input
+            rerun_fragment()
 
     if st.session_state.get("running"):
         time.sleep(0.2)
         st.session_state["running"] = False
-        st.rerun()
+        rerun_fragment()
 
-    if not input and st.session_state.get("prompt"):
+    if not user_input and st.session_state.get("prompt"):
         prompt: str = st.session_state["prompt"]
         st.session_state["prompt"] = ""
         window.user_message.chat_message(f"{api.Message.Role.USER.value}:").write(
@@ -147,6 +169,16 @@ def main():
             window.ai_message_stream_text.write_append(session.chat(prompt=prompt))
         finally:
             st.session_state["running"] = False
+
+
+def main():
+    init_state()
+    session = init_session()
+    if not session:
+        return
+
+    render_sidebar(session.preset)
+    chat_container(session)
 
 
 if __name__ == "__main__":

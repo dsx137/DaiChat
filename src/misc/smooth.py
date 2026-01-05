@@ -1,4 +1,6 @@
+import queue
 import sys
+import threading
 import time
 import typing
 
@@ -24,9 +26,65 @@ def smooth_println(
     show(end)
 
 
+def prefetch_stream(
+    generator: typing.Iterator[typing.Iterable[str]],
+    maxsize: int = 128,
+) -> typing.Iterator[typing.Iterable[str]]:
+    buffer: queue.Queue[typing.Any] = queue.Queue(maxsize=maxsize or 0)
+    sentinel = object()
+    stop_signal = threading.Event()
+
+    def producer() -> None:
+        try:
+            for item in generator:
+                while True:
+                    try:
+                        buffer.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if stop_signal.is_set():
+                            return
+        except Exception as exc:
+            while True:
+                try:
+                    buffer.put(exc, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop_signal.is_set():
+                        return
+        finally:
+            while True:
+                try:
+                    buffer.put(sentinel, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop_signal.is_set():
+                        return
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+
+    try:
+        while True:
+            item = buffer.get()
+            if item is sentinel:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield typing.cast(typing.Iterable[str], item)
+    finally:
+        stop_signal.set()
+        close = getattr(generator, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
 def smooth_generate(
-    generator: typing.Generator[typing.Iterable[str], None, None],
-) -> typing.Generator[str, None, None]:
+    generator: typing.Iterator[typing.Iterable[str]],
+) -> typing.Iterator[str]:
     try:
         while True:
             i = next(generator)
