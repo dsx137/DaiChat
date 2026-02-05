@@ -37,6 +37,7 @@ def init_session() -> Session:
         api_key_input = st.empty()
         model_name_input = st.empty()
         preset_text_input = st.empty()
+        streaming_toggle = st.empty()
         start_button = st.empty()
 
         data["api_key"] = api_key_input.text_input(
@@ -49,6 +50,10 @@ def init_session() -> Session:
         data["preset_text"] = preset_text_input.text_area(
             label="Enter your preset text:", value=data["preset_text"], height=800
         )
+        data["streaming_enabled"] = streaming_toggle.checkbox(
+            label="启用流式输出",
+            value=data.get("streaming_enabled", True),
+        )
 
         if not start_button.button("Start"):
             return None
@@ -59,11 +64,17 @@ def init_session() -> Session:
 
         api_key_input.empty()
         model_name_input.empty()
+        streaming_toggle.empty()
         bot = models.OpenAI(
             api_key=data["api_key"],
             model=data["model_name"],
         )
-        st.session_state["session"] = Session(bot=bot, nickname="Canti")
+        st.session_state["session"] = Session(
+            bot=bot,
+            nickname="Canti",
+            streaming_enabled=data.get("streaming_enabled", True),
+        )
+        st.session_state["streaming_enabled"] = data.get("streaming_enabled", True)
 
         preset_text_input.empty()
         for i in typing.cast(Session, st.session_state["session"]).process_preset(
@@ -74,7 +85,10 @@ def init_session() -> Session:
         with open("data.json", "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
 
-    return typing.cast(Session, st.session_state["session"])
+    session = typing.cast(Session, st.session_state["session"])
+    if not hasattr(session, "streaming_enabled"):
+        session.streaming_enabled = st.session_state.get("streaming_enabled", True)
+    return session
 
 
 def process_command(session: Session, command: str) -> str:

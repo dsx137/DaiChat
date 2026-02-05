@@ -2,9 +2,10 @@ import sys
 import logging
 import datetime
 import typing
-import time
+import streamlit as st
 from .base.api import Message, Bot
 from .misc import util, smooth
+from .misc.retry import DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY, RetryContext, retry
 from streamlit.delta_generator import DeltaGenerator
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,10 @@ class Session:
         history: typing.List[Message] = None,
         history_max_len: int = 20,
         user_send: str = "{prompt}",
+        streaming_enabled: bool = True,
+        stream_max_retries: int = DEFAULT_MAX_RETRIES,
+        stream_retry_delay: float = DEFAULT_RETRY_DELAY,
+        **_: typing.Any,
     ) -> None:
         self.bot = bot
         self.nickname = nickname
@@ -35,6 +40,9 @@ class Session:
         self.history = history
         self.history_max_len = history_max_len
         self.user_send = user_send
+        self.streaming_enabled = streaming_enabled
+        self.stream_max_retries = max(stream_max_retries, 0)
+        self.stream_retry_delay = max(stream_retry_delay, 0.0)
 
     def trim_history(self) -> None:
         while self.history_max_len and len(self.history) > self.history_max_len * 2:
@@ -44,9 +52,80 @@ class Session:
         self,
         message: str,
     ) -> typing.Generator[str, None, None]:
-        yield from self.bot.stream(
-            message=message, history=self.preset + self.history, preamble=self.preamble
+        def start_stream() -> typing.Tuple[str, typing.Iterator[str]]:
+            stream = self.bot.stream(
+                message=message,
+                history=self.preset + self.history,
+                preamble=self.preamble,
+            )
+            try:
+                first_chunk = next(stream)
+            except StopIteration:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                raise RuntimeError("Empty response from stream")
+            except Exception:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                raise
+            return first_chunk, stream
+
+        first_chunk, stream = retry(
+            start_stream,
+            max_retries=self.stream_max_retries,
+            retry_delay=self.stream_retry_delay,
+            on_retry=lambda ctx: self._handle_retry_notification("stream", ctx),
         )
+
+        try:
+            yield first_chunk
+            for chunk in stream:
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def chat_with_retry(self, message: str) -> Message:
+        def attempt() -> Message:
+            reply = self.bot.chat(
+                message=message,
+                history=self.preset + self.history,
+                preamble=self.preamble,
+            )
+            if not reply or not reply.content:
+                raise RuntimeError("Empty response from chat")
+            return reply
+
+        return retry(
+            attempt,
+            max_retries=self.stream_max_retries,
+            retry_delay=self.stream_retry_delay,
+            on_retry=lambda ctx: self._handle_retry_notification("chat", ctx),
+        )
+
+    def _handle_retry_notification(self, mode: str, context: RetryContext) -> None:
+        prefix = "LLM 流式输出异常" if mode == "stream" else "LLM 同步输出异常"
+        toast_text = (
+            f"{prefix}（第 {context.attempt} 次尝试失败）："
+            f"{str(context.exception) or '未知错误'}。"
+            f"准备第 {context.next_attempt} 次重试（剩余 {context.remaining} 次，延迟 {context.backoff:.1f}s）。"
+        )
+        try:
+            st.toast(toast_text)
+        except Exception:
+            logger.warning(toast_text)
 
     def process_preset(self, preset_text: str) -> typing.Generator[str, None, None]:
         try:
@@ -87,16 +166,32 @@ class Session:
 
     def chat(self, prompt: str) -> typing.Iterator[str]:
         reply = ""
+        assistant_message: typing.Optional[Message] = None
         try:
-            raw_stream = self.send_message(message=self.join_user_send(prompt))
-            prefetched_stream = smooth.prefetch_stream(raw_stream)
-            for c in smooth.smooth_generate(prefetched_stream):
-                yield c
-                reply += c
+            if self.streaming_enabled:
+                for c in smooth.smooth_generate(
+                    smooth.prefetch_stream(
+                        self.send_message(message=self.join_user_send(prompt))
+                    )
+                ):
+                    yield c
+                    reply += c
+                assistant_message = Message(Message.Role.ASSISTANT, reply)
+            else:
+                reply_message = self.chat_with_retry(
+                    message=self.join_user_send(prompt)
+                )
+                reply = reply_message.content if reply_message else ""
+                assistant_message = reply_message
+                yield reply
         except GeneratorExit:
             reply += "\n****The conversation is interrupted by the user****"
         self.history.append(Message(Message.Role.USER, prompt))
-        self.history.append(Message(Message.Role.ASSISTANT, reply))
+        self.history.append(
+            assistant_message
+            if assistant_message is not None
+            else Message(Message.Role.ASSISTANT, reply)
+        )
         self.trim_history()
 
     def chat_callback(self, message: str, show: typing.Callable[[str], None]) -> None:

@@ -4,9 +4,9 @@ import cohere
 from .api import Bot, Message
 
 fine = {
-    "temperature": 0.5,
-    "frequency_penalty": 2.0,
-    "presence_penalty": 2.0,
+    "temperature": 0.85,
+    "frequency_penalty": 0.25,
+    "presence_penalty": 0.20,
 }
 
 

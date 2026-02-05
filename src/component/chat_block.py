@@ -5,13 +5,10 @@ from streamlit.delta_generator import DeltaGenerator
 
 def process_chat_block(section: DeltaGenerator, name: str, text: str):
     with section.chat_message(name):
-        match = re.search(r"^<think>(.*?)(?:</think>|$)", text, re.DOTALL)
-
+        match = re.search(r"^\s*<think>(.*?)(?:</think>|$)", text, re.DOTALL)
         if match:
-            thinking_content = match.group(1)
-            body_content = re.sub(
-                r"^<think>.*?(?:</think>|$)", "", text, flags=re.DOTALL
-            )
+            thinking_content = match.group(1).strip()
+            body_content = text[match.end():].lstrip()
         else:
             thinking_content = ""
             body_content = text

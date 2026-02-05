@@ -28,7 +28,7 @@ def smooth_println(
 
 def prefetch_stream(
     generator: typing.Iterator[typing.Iterable[str]],
-    maxsize: int = 128,
+    maxsize: int = 65535,
 ) -> typing.Iterator[typing.Iterable[str]]:
     buffer: queue.Queue[typing.Any] = queue.Queue(maxsize=maxsize or 0)
     sentinel = object()
