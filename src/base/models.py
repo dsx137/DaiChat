@@ -86,14 +86,14 @@ class OpenAI(Bot):
         api_key: str,
         model: str,
         max_tokens: int = 65536,
+        base_url: str = "",
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.max_tokens = max_tokens
         self.client = openai.OpenAI(
             api_key=api_key,
-            base_url="https://ai.liaobots.work/v1",
-            # base_url="https://api.ablai.top/v1",
+            base_url=base_url if base_url else "https://api.openai.com/v1",
         )
 
     def message_to_dict(self, message: Message) -> typing.Dict:
