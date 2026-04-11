@@ -1,20 +1,28 @@
 import re
 import streamlit as st
-from streamlit.delta_generator import DeltaGenerator
+from src.component import Component
 
 
-def process_chat_block(section: DeltaGenerator, name: str, text: str):
-    with section.chat_message(name):
-        match = re.search(r"^\s*<think>(.*?)(?:</think>|$)", text, re.DOTALL)
-        if match:
-            thinking_content = match.group(1).strip()
-            body_content = text[match.end():].lstrip()
-        else:
-            thinking_content = ""
-            body_content = text
+class ChatBlock(Component):
+    def __init__(self):
+        self._dg = st.empty()
 
-        if thinking_content:
-            with st.expander(f"🤔 Thinking..."):
-                st.write(thinking_content)
-        if body_content:
-            st.markdown(body_content, unsafe_allow_html=True)
+    def render(self, name: str, text: str) -> None:
+        with self.chat_message(name):
+            match = re.search(
+                r"^<thinking>([\s\S]*?)</thinking>([\s\S]*)",
+                text,
+                re.DOTALL,
+            )
+            if match:
+                thinking_content = match.group(1).strip()
+                body_content = text[match.end() :].lstrip()
+            else:
+                thinking_content = ""
+                body_content = text
+
+            if thinking_content:
+                with st.expander(f"🤔 Thinking..."):
+                    st.write(thinking_content)
+            if body_content:
+                st.markdown(body_content, unsafe_allow_html=True)

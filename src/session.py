@@ -2,6 +2,7 @@ import sys
 import logging
 import datetime
 import typing
+import re
 import streamlit as st
 from .base.api import Message, Bot
 from .misc import util, smooth
@@ -11,6 +12,10 @@ from streamlit.delta_generator import DeltaGenerator
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 logger.addHandler(logging.StreamHandler())
+
+PRESET_SECTION_RE = re.compile(
+    r"(?m)(^|\n\n)(system|user|user_send|nickname)\s*:",
+)
 
 
 class Session:
@@ -22,7 +27,7 @@ class Session:
         preamble: str = "",
         preset: typing.List[Message] = None,
         history: typing.List[Message] = None,
-        history_max_len: int = 20,
+        history_max_len: int = 10,
         user_send: str = "{prompt}",
         streaming_enabled: bool = True,
         stream_max_retries: int = DEFAULT_MAX_RETRIES,
@@ -131,14 +136,23 @@ class Session:
         try:
             self.preset = []
 
-            paragraphs = preset_text.split("\n\n")
-            for index, paragraph in enumerate(paragraphs):
-                yield f"Processing paragraph {index + 1}/{len(paragraphs)}..."
-                match paragraph.split(":", 1):
-                    case ["system", system]:
-                        self.preamble = system.strip()
-                    case ["user", user]:
-                        message = user.strip()
+            sections = list(PRESET_SECTION_RE.finditer(preset_text))
+            for index, section in enumerate(sections):
+                yield f"Processing paragraph {index + 1}/{len(sections)}..."
+                key = section.group(2)
+                content_start = section.end()
+                content_end = (
+                    sections[index + 1].start()
+                    if index + 1 < len(sections)
+                    else len(preset_text)
+                )
+                content = preset_text[content_start:content_end].strip()
+
+                match key:
+                    case "system":
+                        self.preamble = content
+                    case "user":
+                        message = content
                         reply = self.bot.chat(
                             message=message,
                             history=self.history,
@@ -147,21 +161,22 @@ class Session:
                         yield reply
                         self.preset.append(Message(Message.Role.USER, message))
                         self.preset.append(reply)
-                    case ["user_send", user_send]:
-                        self.user_send = user_send.strip()
-                    case ["nickname", nickname]:
-                        self.nickname = nickname.strip()
-                    case _:
-                        pass
+                    case "user_send":
+                        self.user_send = content
+                    case "nickname":
+                        self.nickname = content
             yield "Preset loaded."
         except GeneratorExit:
             pass
 
     def join_user_send(self, prompt: str) -> str:
-        return self.user_send.format(
-            prompt=prompt,
-            date=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            nickname=self.nickname,
+        return util.replace_placeholder(
+            self.user_send,
+            {
+                "prompt": prompt,
+                "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "nickname": self.nickname,
+            },
         )
 
     def chat(self, prompt: str) -> typing.Iterator[str]:

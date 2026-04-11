@@ -1,3 +1,4 @@
 [server]
 fileWatcherType = "auto"
 runOnSave = true
+disconnectedSessionTTL = 3600
