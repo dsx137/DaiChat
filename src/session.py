@@ -60,7 +60,7 @@ class Session:
         def start_stream() -> typing.Tuple[str, typing.Iterator[str]]:
             stream = self.bot.stream(
                 message=message,
-                history=self.preset + self.history,
+                history=util.strip_context(self.preset + self.history),
                 preamble=self.preamble,
             )
             try:
@@ -106,7 +106,7 @@ class Session:
         def attempt() -> Message:
             reply = self.bot.chat(
                 message=message,
-                history=self.preset + self.history,
+                history=util.strip_context(self.preset + self.history),
                 preamble=self.preamble,
             )
             if not reply or not reply.content:

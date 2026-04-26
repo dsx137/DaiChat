@@ -1,5 +1,29 @@
 import os
-from typing import Dict
+import re
+import copy
+from typing import Dict, List
+
+from ..base.api import Message
+
+_HIDDEN_CONTENT_RE = re.compile(
+    r"<template\s+id\s*=\s*\"hiddenContent-[^\"]*\"[^>]*>[\s\S]*?</template>",
+)
+_THINKING_RE = re.compile(
+    r"<thinking>[\s\S]*?</thinking>",
+)
+
+
+def strip_context(messages: List[Message]) -> List[Message]:
+    result: List[Message] = []
+    for msg in messages:
+        content = msg.content
+        content = _HIDDEN_CONTENT_RE.sub("", content)
+        content = _THINKING_RE.sub("", content)
+        content = content.strip()
+        if not content:
+            content = "[content removed]"
+        result.append(Message(msg.role, content))
+    return result
 
 
 def get_param(name: str, prompt: str = None) -> str:
