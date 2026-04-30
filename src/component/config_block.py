@@ -20,16 +20,16 @@ class ConfigBlock(Component):
             json.dump(data, f, ensure_ascii=False, indent=4)
 
     def render_platform_selector(
-        self, platforms: dict, platform_names: list[str]
+        self, platforms: dict, platform_names: list[str], data: dict
     ) -> tuple[str | None, str | None]:
         col_platform, col_model = self.columns(2)
 
         with col_platform:
             self.write("**Platform**")
-            current_platform = st.session_state.get(
-                "selected_platform", platform_names[0] if platform_names else None
-            )
-            if not platform_names or current_platform not in platform_names:
+            saved_platform = data.get("selected_platform", None)
+            if saved_platform and saved_platform in platform_names:
+                current_platform = saved_platform
+            else:
                 current_platform = platform_names[0] if platform_names else None
             selected_platform_name = self.selectbox(
                 label="Platform",
@@ -39,7 +39,7 @@ class ConfigBlock(Component):
                 disabled=(not platform_names),
                 label_visibility="collapsed",
             )
-            st.session_state["selected_platform"] = selected_platform_name
+            data["selected_platform"] = selected_platform_name
 
         with col_model:
             self.write("**Model**")
@@ -48,12 +48,19 @@ class ConfigBlock(Component):
             )
             platform_models = platform_config.get("models", [])
             if platform_models:
+                saved_model = data.get("selected_model", None)
+                if saved_model and saved_model in platform_models:
+                    model_index = platform_models.index(saved_model)
+                else:
+                    model_index = 0
                 selected_model = self.selectbox(
                     label="Model",
                     options=platform_models,
+                    index=model_index,
                     key="model_selectbox",
                     label_visibility="collapsed",
                 )
+                data["selected_model"] = selected_model
             else:
                 self.warning("No models available")
                 selected_model = None
@@ -208,9 +215,10 @@ class ConfigBlock(Component):
                     self._save_data(data)
                     st.toast("Credentials saved", icon="✅")
 
-    def render_preset_and_mods(self, data: dict) -> tuple[str, list[str], bool]:
+    def render_preset_and_mods(self, data: dict) -> tuple[str, list[str], bool, bool]:
         preset_text_input = self.empty()
         streaming_toggle = self.empty()
+        thinking_toggle = self.empty()
 
         data["preset_text"] = preset_text_input.text_area(
             label="Enter your preset text:",
@@ -221,9 +229,12 @@ class ConfigBlock(Component):
         available_mods = load_mods("mods")
         mod_names = list(available_mods.keys())
         if mod_names:
+            saved_mods = data.get("selected_mods", [])
+            default_mods = [m for m in saved_mods if m in mod_names]
             selected_mods = self.multiselect(
                 "Select mods",
                 options=mod_names,
+                default=default_mods,
                 key="mod_select",
                 placeholder="No mods selected",
             )
@@ -237,10 +248,16 @@ class ConfigBlock(Component):
             value=data.get("streaming_enabled", True),
         )
 
+        data["thinking_enabled"] = thinking_toggle.checkbox(
+            label="启用思考模式",
+            value=data.get("thinking_enabled", False),
+        )
+
         return (
             data.get("preset_text", ""),
             selected_mods,
             data.get("streaming_enabled", True),
+            data.get("thinking_enabled", False),
         )
 
     def create_session(

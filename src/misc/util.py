@@ -11,6 +11,9 @@ _HIDDEN_CONTENT_RE = re.compile(
 _THINKING_RE = re.compile(
     r"<thinking>[\s\S]*?</thinking>",
 )
+_OPEN_THINKING_RE = re.compile(
+    r"<thinking>[\s\S]*$",
+)
 
 
 def strip_context(messages: List[Message]) -> List[Message]:
@@ -19,6 +22,7 @@ def strip_context(messages: List[Message]) -> List[Message]:
         content = msg.content
         content = _HIDDEN_CONTENT_RE.sub("", content)
         content = _THINKING_RE.sub("", content)
+        content = _OPEN_THINKING_RE.sub("", content)
         content = content.strip()
         if not content:
             content = "[content removed]"

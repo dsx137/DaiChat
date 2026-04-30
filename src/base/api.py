@@ -24,7 +24,7 @@ class Bot:
     def chat(
         self,
         message: str,
-        preamble: str = "",
+        system: str = "",
         history: typing.Iterable[Message] = None,
     ) -> Message:
         pass
@@ -32,7 +32,7 @@ class Bot:
     def stream(
         self,
         message: str,
-        preamble: str = "",
+        system: str = "",
         history: typing.Iterable[Message] = None,
     ) -> typing.Generator[str, None, None]:
         pass

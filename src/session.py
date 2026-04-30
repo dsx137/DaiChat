@@ -24,7 +24,7 @@ class Session:
         self,
         bot: Bot,
         nickname: str,
-        preamble: str = "",
+        system: str = "",
         preset: typing.List[Message] = None,
         history: typing.List[Message] = None,
         history_max_len: int = 10,
@@ -36,7 +36,7 @@ class Session:
     ) -> None:
         self.bot = bot
         self.nickname = nickname
-        self.preamble = preamble
+        self.system = system
         if not preset:
             preset = []
         self.preset = preset
@@ -61,7 +61,7 @@ class Session:
             stream = self.bot.stream(
                 message=message,
                 history=util.strip_context(self.preset + self.history),
-                preamble=self.preamble,
+                system=self.system,
             )
             try:
                 first_chunk = next(stream)
@@ -107,7 +107,7 @@ class Session:
             reply = self.bot.chat(
                 message=message,
                 history=util.strip_context(self.preset + self.history),
-                preamble=self.preamble,
+                system=self.system,
             )
             if not reply or not reply.content:
                 raise RuntimeError("Empty response from chat")
@@ -150,17 +150,20 @@ class Session:
 
                 match key:
                     case "system":
-                        self.preamble = content
+                        self.system = content
                     case "user":
-                        message = content
-                        reply = self.bot.chat(
-                            message=message,
-                            history=self.history,
-                            preamble=self.preamble,
-                        )
-                        yield reply
-                        self.preset.append(Message(Message.Role.USER, message))
-                        self.preset.append(reply)
+                        # message = content
+                        # reply = self.bot.chat(
+                        #     message=message,
+                        #     history=self.history,
+                        #     system=self.system,
+                        # )
+                        # yield reply
+                        # self.preset.append(Message(Message.Role.USER, message))
+                        # self.preset.append(reply)
+                        self.preset.append(Message(Message.Role.USER, content))
+                    case "assistant":
+                        self.preset.append(Message(Message.Role.ASSISTANT, content))
                     case "user_send":
                         self.user_send = content
                     case "nickname":
@@ -212,25 +215,3 @@ class Session:
     def chat_callback(self, message: str, show: typing.Callable[[str], None]) -> None:
         for i in self.chat(message=message):
             show(i)
-
-
-# T = typing.TypeVar("T")
-
-
-# def retry(func: typing.Callable[[None], T]) -> T:
-#     error_times = 0
-
-#     while True:
-#         res = func()
-#         try:
-#             if not res:
-#                 raise Exception("No response received.")
-#             return res
-#         except Exception as e:
-#             error_times += 1
-#             if error_times >= 3:
-#                 show("Error occurred too many times.")
-#                 raise e
-#             else:
-#                 show(e)
-#                 show("Error occurred. Retrying...")

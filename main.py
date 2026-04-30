@@ -49,12 +49,12 @@ def init_session() -> Session:
             return None
 
         selected_platform_name, selected_model = cfg.render_platform_selector(
-            platforms, platform_names
+            platforms, platform_names, data
         )
         cfg.render_management_panel(
             platforms, platform_names, selected_platform_name, data
         )
-        preset_text, selected_mods, streaming_enabled = cfg.render_preset_and_mods(data)
+        preset_text, selected_mods, streaming_enabled, thinking_enabled = cfg.render_preset_and_mods(data)
 
         start_button = st.empty()
 
@@ -71,7 +71,6 @@ def init_session() -> Session:
         )
 
         platform_config = platforms.get(selected_platform_name, {})
-        channel = platform_config.get("channel", "openai")
         api_key = platform_config.get("api_key", "")
         base_url = platform_config.get("base_url", "")
 
@@ -84,14 +83,12 @@ def init_session() -> Session:
             st.error("Please select a model")
             return None
 
-        if channel == "openai":
-            bot = models.OpenAI(
-                api_key=api_key, model=selected_model, base_url=base_url
-            )
-        else:
-            bot = models.OpenAI(
-                api_key=api_key, model=selected_model, base_url=base_url
-            )
+        bot = models.OpenAI(
+            api_key=api_key,
+            model=selected_model,
+            base_url=base_url,
+            thinking_enabled=thinking_enabled,
+        )
         session = Session(
             bot=bot,
             nickname="Canti",
