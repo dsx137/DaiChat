@@ -7,6 +7,7 @@ from src.base import api, models
 from src.mod import apply_mods
 from src.component.chat_block import ChatBlock
 from src.component.config_block import ConfigBlock
+from src.component.model_switch_block import ModelSwitchBlock
 
 
 def rerun_app():
@@ -54,7 +55,9 @@ def init_session() -> Session:
         cfg.render_management_panel(
             platforms, platform_names, selected_platform_name, data
         )
-        preset_text, selected_mods, streaming_enabled, thinking_enabled = cfg.render_preset_and_mods(data)
+        preset_text, selected_mods, streaming_enabled, thinking_enabled = (
+            cfg.render_preset_and_mods(data)
+        )
 
         start_button = st.empty()
 
@@ -72,7 +75,6 @@ def init_session() -> Session:
 
         platform_config = platforms.get(selected_platform_name, {})
         api_key = platform_config.get("api_key", "")
-        base_url = platform_config.get("base_url", "")
 
         cfg._save_data(data)
 
@@ -86,7 +88,7 @@ def init_session() -> Session:
         bot = models.OpenAI(
             api_key=api_key,
             model=selected_model,
-            base_url=base_url,
+            base_url=platform_config.get("base_url", ""),
             thinking_enabled=thinking_enabled,
         )
         session = Session(
@@ -96,6 +98,10 @@ def init_session() -> Session:
         )
         st.session_state["session"] = session
         st.session_state["streaming_enabled"] = streaming_enabled
+        st.session_state["runtime_platform"] = selected_platform_name
+        st.session_state["runtime_model"] = selected_model
+        st.session_state["runtime_thinking_enabled"] = thinking_enabled
+        st.session_state["runtime_streaming_enabled"] = streaming_enabled
 
         for i in typing.cast(Session, st.session_state["session"]).process_preset(
             preset_with_mods
@@ -157,9 +163,11 @@ def init_state():
         st.session_state["debug_info"] = ""
 
 
-def render_sidebar(preset: typing.Iterable[api.Message]) -> None:
+def show_sidebar(session: Session) -> None:
     with st.sidebar.container():
-        for message in preset:
+        ModelSwitchBlock().render(session)
+        st.divider()
+        for message in session.preset:
             ChatBlock().render(message.role.value, message.content)
 
 
@@ -204,7 +212,7 @@ def main():
     session = init_session()
     if not session:
         return
-    render_sidebar(session.preset)
+    show_sidebar(session)
     chat_container(session)
 
 

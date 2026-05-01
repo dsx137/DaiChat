@@ -53,6 +53,9 @@ class Session:
         while self.history_max_len and len(self.history) > self.history_max_len * 2:
             self.history = self.history[2:]
 
+    def set_bot(self, bot: Bot) -> None:
+        self.bot = bot
+
     def send_message(
         self,
         message: str,
