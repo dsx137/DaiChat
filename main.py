@@ -9,6 +9,11 @@ from src.component.chat_block import ChatBlock
 from src.component.config_block import ConfigBlock
 from src.component.model_switch_block import ModelSwitchBlock
 
+CONTINUE_PROMPT = (
+    "Please continue from where you left off. Do not repeat what you have already "
+    "said, and ensure the flow remains consistent with the previous part."
+)
+
 
 def rerun_app():
     st.rerun()
@@ -148,6 +153,11 @@ def process_command(session: Session, command: str) -> str:
                 return "Chat history too short."
             session.history[-1].content = " ".join(content)
             return "Reply changed."
+        case ["/ctn"]:
+            if not session.history or session.history[-1].role != api.Message.Role.ASSISTANT:
+                return "No assistant message to continue."
+            st.session_state["prompt"] = CONTINUE_PROMPT
+            st.session_state["continue_last_assistant"] = True
         case ["/raw", *content]:
             st.session_state["prompt"] = " ".join(content)
         case _:
@@ -161,6 +171,8 @@ def init_state():
         st.session_state["prompt"] = ""
     if not st.session_state.get("debug_info"):
         st.session_state["debug_info"] = ""
+    if not st.session_state.get("continue_last_assistant"):
+        st.session_state["continue_last_assistant"] = False
 
 
 def show_sidebar(session: Session) -> None:
@@ -173,7 +185,17 @@ def show_sidebar(session: Session) -> None:
 
 def chat_container(session: Session) -> None:
     window = Window()
-    window.show_history(history=session.history)
+    continue_last_assistant = bool(st.session_state.get("continue_last_assistant"))
+    continuing_message = (
+        session.history[-1]
+        if continue_last_assistant
+        and session.history
+        and session.history[-1].role == api.Message.Role.ASSISTANT
+        else None
+    )
+    window.show_history(
+        history=session.history[:-1] if continuing_message is not None else session.history
+    )
 
     user_input = window.show_chat_input()
 
@@ -199,10 +221,23 @@ def chat_container(session: Session) -> None:
     if not user_input and st.session_state.get("prompt"):
         prompt: str = st.session_state["prompt"]
         st.session_state["prompt"] = ""
-        window.user_message.render(api.Message.Role.USER.value, prompt)
+        append_to_last_assistant = continuing_message is not None
+        st.session_state["continue_last_assistant"] = False
+        if append_to_last_assistant:
+            window.ai_message_stream_text.set_text(
+                continuing_message.content,
+                render=True,
+            )
+        else:
+            window.user_message.render(api.Message.Role.USER.value, prompt)
         st.session_state["running"] = True
         try:
-            window.ai_message_stream_text.write_append(session.chat(prompt=prompt))
+            window.ai_message_stream_text.write_append(
+                session.chat(
+                    prompt=prompt,
+                    append_to_last_assistant=append_to_last_assistant,
+                )
+            )
         finally:
             st.session_state["running"] = False
 

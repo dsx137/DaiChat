@@ -185,9 +185,19 @@ class Session:
             },
         )
 
-    def chat(self, prompt: str) -> typing.Iterator[str]:
+    def chat(
+        self,
+        prompt: str,
+        append_to_last_assistant: bool = False,
+    ) -> typing.Iterator[str]:
         reply = ""
         assistant_message: typing.Optional[Message] = None
+        last_assistant_target = bool(
+            append_to_last_assistant
+            and self.history
+            and self.history[-1].role == Message.Role.ASSISTANT
+        )
+        streamed_to_last_assistant = False
         try:
             if self.streaming_enabled:
                 for c in smooth.smooth_generate(
@@ -195,9 +205,13 @@ class Session:
                         self.send_message(message=self.join_user_send(prompt))
                     )
                 ):
-                    yield c
+                    if last_assistant_target:
+                        self.history[-1].content += c
+                        streamed_to_last_assistant = True
                     reply += c
-                assistant_message = Message(Message.Role.ASSISTANT, reply)
+                    yield c
+                if not last_assistant_target:
+                    assistant_message = Message(Message.Role.ASSISTANT, reply)
             else:
                 reply_message = self.chat_with_retry(
                     message=self.join_user_send(prompt)
@@ -206,13 +220,19 @@ class Session:
                 assistant_message = reply_message
                 yield reply
         except GeneratorExit:
-            reply += "\n****The conversation is interrupted by the user****"
-        self.history.append(Message(Message.Role.USER, prompt))
-        self.history.append(
-            assistant_message
-            if assistant_message is not None
-            else Message(Message.Role.ASSISTANT, reply)
-        )
+            if not last_assistant_target:
+                reply += "\n****The conversation is interrupted by the user****"
+        reply_content = assistant_message.content if assistant_message is not None else reply
+        if last_assistant_target:
+            if not streamed_to_last_assistant:
+                self.history[-1].content += reply_content
+        else:
+            self.history.append(Message(Message.Role.USER, prompt))
+            self.history.append(
+                assistant_message
+                if assistant_message is not None
+                else Message(Message.Role.ASSISTANT, reply)
+            )
         self.trim_history()
 
     def chat_callback(self, message: str, show: typing.Callable[[str], None]) -> None:

@@ -12,6 +12,11 @@ class StreamText:
         self.text = ""
         self.write_provider = writer
 
+    def set_text(self, text: str, render: bool = False) -> None:
+        self.text = text
+        if render:
+            self.write_provider(self.text)
+
     def write(self, text: str) -> None:
         self.text += text
         self.write_provider(self.text)
