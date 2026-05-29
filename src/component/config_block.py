@@ -94,7 +94,7 @@ class ConfigBlock(Component):
                     )
                 with col_channel:
                     new_channel = st.selectbox(
-                        "Channel", options=["openai"], key="new_channel"
+                        "Channel", options=models.CHANNELS, key="new_channel"
                     )
 
                 if st.button(
@@ -113,6 +113,7 @@ class ConfigBlock(Component):
                         data["platforms"] = platforms
                         self._save_data(data)
                         self.toast(f"Platform '{new_platform_name}' added", icon="✅")
+                        st.rerun()
                     else:
                         self.error("Invalid name or platform already exists")
 
@@ -139,6 +140,7 @@ class ConfigBlock(Component):
                             self.toast(
                                 f"Platform '{delete_platform}' deleted", icon="✅"
                             )
+                            st.rerun()
                 else:
                     self.warning("No platforms to delete")
 
@@ -160,6 +162,7 @@ class ConfigBlock(Component):
                             data["platforms"][selected_platform_name] = platform_config
                             self._save_data(data)
                             self.toast(f"Model '{new_model}' added", icon="✅")
+                            st.rerun()
 
                 with col_m2:
                     st.write("**Remove Model**")
@@ -183,11 +186,24 @@ class ConfigBlock(Component):
                                 ] = platform_config
                                 self._save_data(data)
                                 self.toast(f"Model '{delete_model}' removed", icon="✅")
+                                st.rerun()
                     else:
                         self.info("No models to remove")
 
             elif management_action == "Manage API Key" and selected_platform_name:
                 platform_config = platforms[selected_platform_name]
+                current_channel = platform_config.get("channel", "openai")
+                channel_index = (
+                    models.CHANNELS.index(current_channel)
+                    if current_channel in models.CHANNELS
+                    else 0
+                )
+                channel = st.selectbox(
+                    "Channel",
+                    options=models.CHANNELS,
+                    index=channel_index,
+                    key="channel_input",
+                )
                 st.write("**API Credentials**")
                 api_key_value = platform_config.get("api_key", "")
                 api_key = st.text_input(
@@ -202,6 +218,11 @@ class ConfigBlock(Component):
                     value=platform_config.get("base_url", ""),
                     key="base_url_input",
                 )
+                if channel == "gemini" and not base_url:
+                    st.caption(
+                        "Gemini 默认使用 "
+                        "https://generativelanguage.googleapis.com/v1beta"
+                    )
 
                 if st.button(
                     "Save Credentials",
@@ -209,11 +230,13 @@ class ConfigBlock(Component):
                     type="primary",
                     use_container_width=True,
                 ):
+                    platform_config["channel"] = channel
                     platform_config["api_key"] = api_key
                     platform_config["base_url"] = base_url
                     data["platforms"][selected_platform_name] = platform_config
                     self._save_data(data)
                     st.toast("Credentials saved", icon="✅")
+                    st.rerun()
 
     def render_preset_and_mods(self, data: dict) -> tuple[str, list[str], bool, bool]:
         preset_text_input = self.empty()
@@ -267,6 +290,12 @@ class ConfigBlock(Component):
         base_url: str,
         streaming_enabled: bool = True,
         nickname: str = "Canti",
+        channel: str = "openai",
     ) -> Session:
-        bot = models.OpenAI(api_key=api_key, model=model, base_url=base_url)
+        bot = models.create_bot(
+            channel=channel,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+        )
         return Session(bot=bot, nickname=nickname, streaming_enabled=streaming_enabled)

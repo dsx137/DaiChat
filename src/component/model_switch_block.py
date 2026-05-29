@@ -77,7 +77,8 @@ class ModelSwitchBlock(Component):
                 st.error("API Key is required")
                 return
             session.set_bot(
-                models.OpenAI(
+                models.create_bot(
+                    channel=platform_config.get("channel", "openai"),
                     api_key=platform_config.get("api_key", ""),
                     model=selected_model,
                     base_url=platform_config.get("base_url", ""),

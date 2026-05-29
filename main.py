@@ -35,7 +35,7 @@ def init_session() -> Session:
                 "Platform Name", key="new_platform_name_initial"
             )
             new_channel = st.selectbox(
-                "Channel", options=["openai"], key="new_channel_initial"
+                "Channel", options=models.CHANNELS, key="new_channel_initial"
             )
             if st.button(
                 "Add Platform", key="add_platform_btn_initial", type="primary"
@@ -50,6 +50,7 @@ def init_session() -> Session:
                     data["platforms"] = platforms
                     cfg._save_data(data)
                     st.toast(f"Platform '{new_platform_name}' added", icon="✅")
+                    st.rerun()
                 else:
                     st.error("Please enter a platform name")
             return None
@@ -90,7 +91,8 @@ def init_session() -> Session:
             st.error("Please select a model")
             return None
 
-        bot = models.OpenAI(
+        bot = models.create_bot(
+            channel=platform_config.get("channel", "openai"),
             api_key=api_key,
             model=selected_model,
             base_url=platform_config.get("base_url", ""),

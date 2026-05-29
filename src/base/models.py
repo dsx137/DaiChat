@@ -1,32 +1,98 @@
 import typing
+
+from google import genai
+from google.genai import types
 import openai
-import cohere
 from .api import Bot, Message
 
 
-class Cohere(Bot):
+CHANNELS = ["openai", "gemini"]
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_API_VERSIONS = ("/v1beta", "/v1alpha", "/v1")
+
+
+def _normalize_gemini_sdk_base_url(base_url: str) -> tuple[str, str | None]:
+    normalized = base_url.rstrip("/")
+    lowered = normalized.lower()
+    for version in GEMINI_API_VERSIONS:
+        if lowered.endswith(version):
+            return normalized[: -len(version)].rstrip("/"), version.removeprefix("/")
+    return normalized, None
+
+
+class Gemini(Bot):
 
     role_map = {
-        Message.Role.USER: "USER",
-        Message.Role.ASSISTANT: "CHATBOT",
+        Message.Role.USER: "user",
+        Message.Role.ASSISTANT: "model",
     }
 
     def __init__(
         self,
         api_key: str,
-        model: str = "command-r-plus-08-2024",
+        model: str = "gemini-2.5-flash",
         max_tokens: int = 65536,
+        base_url: str = "",
+        timeout: float = 120.0,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.max_tokens = max_tokens
-        self.client = cohere.Client(api_key=api_key)
+        self.base_url = (base_url or GEMINI_DEFAULT_BASE_URL).rstrip("/")
+        self.timeout = timeout
+        http_options = types.HttpOptions(timeout=int(timeout * 1000))
+        if base_url:
+            sdk_base_url, api_version = _normalize_gemini_sdk_base_url(self.base_url)
+            http_options = types.HttpOptions(
+                baseUrl=sdk_base_url,
+                apiVersion=api_version,
+                headers={"x-goog-api-key": api_key},
+                timeout=int(timeout * 1000),
+            )
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=http_options,
+        )
 
     def message_to_dict(self, message: Message) -> typing.Dict:
+        if message.role == Message.Role.SYSTEM:
+            return {"parts": [{"text": message.content}]}
         return {
             "role": self.role_map[message.role],
-            "text": message.content,
+            "parts": [{"text": message.content}],
         }
+
+    def _content_from_message(self, message: Message) -> types.Content:
+        return types.Content(
+            role=self.role_map[message.role],
+            parts=[types.Part(text=message.content)],
+        )
+
+    def _build_request(
+        self,
+        message: str,
+        system: str = "",
+        history: typing.Iterable[Message] = None,
+    ) -> tuple[list[types.Content], types.GenerateContentConfig]:
+        if history is None:
+            history = []
+        history_list = list(history)
+        system_parts = [system] if system else []
+        system_parts.extend(
+            m.content for m in history_list if m.role == Message.Role.SYSTEM and m.content
+        )
+        contents = [
+            self._content_from_message(m)
+            for m in history_list
+            if m.role in self.role_map and m.content
+        ]
+        contents.append(self._content_from_message(Message(Message.Role.USER, message)))
+
+        config_params: dict[str, typing.Any] = {"maxOutputTokens": self.max_tokens}
+        if system_parts:
+            config_params["systemInstruction"] = "\n\n".join(system_parts)
+        return contents, types.GenerateContentConfig(**config_params)
 
     def chat(
         self,
@@ -34,41 +100,41 @@ class Cohere(Bot):
         system: str = "",
         history: typing.Iterable[Message] = None,
     ) -> Message:
-        if history is None:
-            history = []
+        contents, config = self._build_request(
+            message=message,
+            system=system,
+            history=history,
+        )
+        response = self.client.models.generate_content(
+            model=self.model,
+            contents=contents,
+            config=config,
+        )
         return Message(
             role=Message.Role.ASSISTANT,
-            content=self.client.chat(
-                message=message,
-                preamble=system,
-                model=self.model,
-                max_tokens=self.max_tokens,
-                chat_history=[self.message_to_dict(m) for m in history],
-            ).text,
+            content=response.text or "",
         )
 
     def stream(
-        self, message, system="", history: typing.Iterable[Message] = None
+        self,
+        message: str,
+        system: str = "",
+        history: typing.Iterable[Message] = None,
     ) -> typing.Generator[str, None, None]:
-        if history is None:
-            history = []
-        total = ""
-        response = self.client.chat_stream(
+        contents, config = self._build_request(
             message=message,
-            preamble=system,
-            model=self.model,
-            max_tokens=self.max_tokens,
-            chat_history=[self.message_to_dict(m) for m in history],
+            system=system,
+            history=history,
         )
         try:
-            for stream_message in response:
-                if stream_message.event_type == "text-generation":
-                    yield stream_message.text
-                    total += stream_message.text
-                elif stream_message.event_type == "stream-end":
-                    pass
-                elif stream_message.event_type == "stream-start":
-                    pass
+            for chunk in self.client.models.generate_content_stream(
+                model=self.model,
+                contents=contents,
+                config=config,
+            ):
+                text = chunk.text or ""
+                if text:
+                    yield text
         except GeneratorExit:
             pass
 
@@ -89,7 +155,7 @@ class OpenAI(Bot):
         self.thinking_enabled = thinking_enabled
         self.client = openai.OpenAI(
             api_key=api_key,
-            base_url=base_url if base_url else "https://api.openai.com/v1",
+            base_url=base_url if base_url else OPENAI_DEFAULT_BASE_URL,
         )
 
     def _build_params(self, messages: list, *, stream: bool = False) -> dict:
@@ -191,3 +257,23 @@ class OpenAI(Bot):
                 yield "\n\n⚠️ 模型只返回了思考内容，未返回最终回答。可以尝试提高 max_tokens 或重试。"
         except GeneratorExit:
             pass
+
+
+def create_bot(
+    channel: str,
+    api_key: str,
+    model: str,
+    base_url: str = "",
+    thinking_enabled: bool = False,
+) -> Bot:
+    normalized_channel = (channel or "openai").lower()
+    if normalized_channel == "gemini":
+        return Gemini(api_key=api_key, model=model, base_url=base_url)
+    if normalized_channel == "openai":
+        return OpenAI(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            thinking_enabled=thinking_enabled,
+        )
+    raise ValueError(f"Unsupported channel: {channel}")
