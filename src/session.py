@@ -4,7 +4,7 @@ import datetime
 import typing
 import re
 import streamlit as st
-from .base.api import Message, Bot
+from .base.api import Attachment, Message, Bot
 from .misc import util, smooth
 from .misc.retry import DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY, RetryContext, retry
 from streamlit.delta_generator import DeltaGenerator
@@ -59,12 +59,14 @@ class Session:
     def send_message(
         self,
         message: str,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> typing.Generator[str, None, None]:
         def start_stream() -> typing.Tuple[str, typing.Iterator[str]]:
             stream = self.bot.stream(
                 message=message,
                 history=util.strip_context(self.preset + self.history),
                 system=self.system,
+                attachments=attachments,
             )
             try:
                 first_chunk = next(stream)
@@ -105,12 +107,17 @@ class Session:
                 except Exception:
                     pass
 
-    def chat_with_retry(self, message: str) -> Message:
+    def chat_with_retry(
+        self,
+        message: str,
+        attachments: typing.Iterable[Attachment] = None,
+    ) -> Message:
         def attempt() -> Message:
             reply = self.bot.chat(
                 message=message,
                 history=util.strip_context(self.preset + self.history),
                 system=self.system,
+                attachments=attachments,
             )
             if not reply or not reply.content:
                 raise RuntimeError("Empty response from chat")
@@ -188,9 +195,11 @@ class Session:
     def chat(
         self,
         prompt: str,
+        attachments: typing.Iterable[Attachment] = None,
         append_to_last_assistant: bool = False,
     ) -> typing.Iterator[str]:
         reply = ""
+        attachments = list(attachments or [])
         assistant_message: typing.Optional[Message] = None
         last_assistant_target = bool(
             append_to_last_assistant
@@ -202,7 +211,10 @@ class Session:
             if self.streaming_enabled:
                 for c in smooth.smooth_generate(
                     smooth.prefetch_stream(
-                        self.send_message(message=self.join_user_send(prompt))
+                        self.send_message(
+                            message=self.join_user_send(prompt),
+                            attachments=attachments,
+                        )
                     )
                 ):
                     if last_assistant_target:
@@ -214,7 +226,8 @@ class Session:
                     assistant_message = Message(Message.Role.ASSISTANT, reply)
             else:
                 reply_message = self.chat_with_retry(
-                    message=self.join_user_send(prompt)
+                    message=self.join_user_send(prompt),
+                    attachments=attachments,
                 )
                 reply = reply_message.content if reply_message else ""
                 assistant_message = reply_message
@@ -227,7 +240,7 @@ class Session:
             if not streamed_to_last_assistant:
                 self.history[-1].content += reply_content
         else:
-            self.history.append(Message(Message.Role.USER, prompt))
+            self.history.append(Message(Message.Role.USER, prompt, attachments))
             self.history.append(
                 assistant_message
                 if assistant_message is not None

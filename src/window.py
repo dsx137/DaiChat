@@ -24,8 +24,12 @@ class Window:
             writer=lambda x: self.debug_info.info(x),
         )
 
-    def show_chat_input(self) -> str:
-        return self.chat_input.chat_input(placeholder=f"{api.Message.Role.USER.value}:")
+    def show_chat_input(self) -> typing.Any:
+        return self.chat_input.chat_input(
+            placeholder=f"{api.Message.Role.USER.value}:",
+            accept_file="multiple",
+            file_type=["png", "jpg", "jpeg", "webp", "gif"],
+        )
 
     def show_sidebar(self, preset: typing.Iterable[api.Message]):
         with st.sidebar.container():
@@ -35,7 +39,11 @@ class Window:
     def show_history(self, history: typing.Iterable[api.Message]):
         with self.history.container():
             for message in history:
-                ChatBlock().render(message.role.value, message.content)
+                ChatBlock().render(
+                    message.role.value,
+                    message.content,
+                    message.attachments,
+                )
 
     def show_debug_info(self, info: str):
         self.debug_info_stream_text.write_append(smooth.smooth_generate(iter(info)))

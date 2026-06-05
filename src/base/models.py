@@ -1,9 +1,10 @@
+import base64
 import typing
 
 from google import genai
 from google.genai import types
 import openai
-from .api import Bot, Message
+from .api import Attachment, Bot, Message
 
 
 CHANNELS = ["openai", "gemini"]
@@ -63,10 +64,33 @@ class Gemini(Bot):
             "parts": [{"text": message.content}],
         }
 
+    def _parts_from_text_and_attachments(
+        self,
+        text: str,
+        attachments: typing.Iterable[Attachment] = None,
+    ) -> list[types.Part]:
+        parts = [types.Part(text=text)] if text else []
+        parts.extend(
+            types.Part(
+                inlineData=types.Blob(
+                    data=attachment.data,
+                    mimeType=attachment.mime_type,
+                )
+            )
+            for attachment in attachments or []
+            if attachment.is_image
+        )
+        if not parts:
+            parts.append(types.Part(text=""))
+        return parts
+
     def _content_from_message(self, message: Message) -> types.Content:
         return types.Content(
             role=self.role_map[message.role],
-            parts=[types.Part(text=message.content)],
+            parts=self._parts_from_text_and_attachments(
+                message.content,
+                message.attachments,
+            ),
         )
 
     def _build_request(
@@ -74,6 +98,7 @@ class Gemini(Bot):
         message: str,
         system: str = "",
         history: typing.Iterable[Message] = None,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> tuple[list[types.Content], types.GenerateContentConfig]:
         if history is None:
             history = []
@@ -85,9 +110,14 @@ class Gemini(Bot):
         contents = [
             self._content_from_message(m)
             for m in history_list
-            if m.role in self.role_map and m.content
+            if m.role in self.role_map and (m.content or m.attachments)
         ]
-        contents.append(self._content_from_message(Message(Message.Role.USER, message)))
+        contents.append(
+            types.Content(
+                role=self.role_map[Message.Role.USER],
+                parts=self._parts_from_text_and_attachments(message, attachments),
+            )
+        )
 
         config_params: dict[str, typing.Any] = {"maxOutputTokens": self.max_tokens}
         if system_parts:
@@ -99,11 +129,13 @@ class Gemini(Bot):
         message: str,
         system: str = "",
         history: typing.Iterable[Message] = None,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> Message:
         contents, config = self._build_request(
             message=message,
             system=system,
             history=history,
+            attachments=attachments,
         )
         response = self.client.models.generate_content(
             model=self.model,
@@ -120,11 +152,13 @@ class Gemini(Bot):
         message: str,
         system: str = "",
         history: typing.Iterable[Message] = None,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> typing.Generator[str, None, None]:
         contents, config = self._build_request(
             message=message,
             system=system,
             history=history,
+            attachments=attachments,
         )
         try:
             for chunk in self.client.models.generate_content_stream(
@@ -170,10 +204,38 @@ class OpenAI(Bot):
             params["stream"] = True
         return params
 
+    def _message_content(
+        self,
+        text: str,
+        attachments: typing.Iterable[Attachment] = None,
+    ) -> str | list[dict[str, typing.Any]]:
+        image_attachments = [
+            attachment for attachment in attachments or [] if attachment.is_image
+        ]
+        if not image_attachments:
+            return text
+
+        content: list[dict[str, typing.Any]] = []
+        if text:
+            content.append({"type": "text", "text": text})
+        content.extend(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:"
+                    + attachment.mime_type
+                    + ";base64,"
+                    + base64.b64encode(attachment.data).decode("ascii"),
+                },
+            }
+            for attachment in image_attachments
+        )
+        return content
+
     def message_to_dict(self, message: Message) -> typing.Dict:
         return {
             "role": message.role.value,
-            "content": message.content,
+            "content": self._message_content(message.content, message.attachments),
         }
 
     def chat(
@@ -181,6 +243,7 @@ class OpenAI(Bot):
         message: str,
         system: str = "",
         history: typing.Iterable[Message] = None,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> Message:
         if history is None:
             history = []
@@ -188,7 +251,7 @@ class OpenAI(Bot):
             self.message_to_dict(m)
             for m in ([Message(Message.Role.SYSTEM, system)] if system != "" else [])
             + history
-            + [Message(Message.Role.USER, message)]
+            + [Message(Message.Role.USER, message, attachments)]
         ]
         try:
             completion = self.client.chat.completions.create(
@@ -218,6 +281,7 @@ class OpenAI(Bot):
         message: str,
         system: str = "",
         history: typing.Iterable[Message] = None,
+        attachments: typing.Iterable[Attachment] = None,
     ) -> typing.Generator[str, None, None]:
         if history is None:
             history = []
@@ -228,7 +292,7 @@ class OpenAI(Bot):
                     [Message(Message.Role.SYSTEM, system)] if system != "" else []
                 )
                 + history
-                + [Message(Message.Role.USER, message)]
+                + [Message(Message.Role.USER, message, attachments)]
             ]
             response = self.client.chat.completions.create(
                 **self._build_params(messages, stream=True),

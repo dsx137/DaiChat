@@ -2,7 +2,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from src.base.api import Message
+from src.base.api import Attachment, Message
 from src.base.models import Gemini, OpenAI, create_bot, _normalize_gemini_sdk_base_url
 
 
@@ -45,6 +45,40 @@ class GeminiTest(unittest.TestCase):
         )
         self.assertEqual(config.max_output_tokens, 123)
         self.assertEqual(config.system_instruction, "system prompt\n\nhistory system")
+
+    def test_build_request_includes_image_attachments(self) -> None:
+        bot = Gemini(api_key="test-key")
+        attachment = Attachment(
+            filename="cat.png",
+            mime_type="image/png",
+            data=b"image-bytes",
+        )
+
+        contents, _ = bot._build_request(
+            message="describe this",
+            attachments=[attachment],
+        )
+
+        parts = contents[-1].parts
+        self.assertEqual(parts[0].text, "describe this")
+        self.assertEqual(parts[1].inline_data.mime_type, "image/png")
+        self.assertEqual(parts[1].inline_data.data, b"image-bytes")
+
+    def test_build_request_keeps_image_only_history(self) -> None:
+        bot = Gemini(api_key="test-key")
+        attachment = Attachment(
+            filename="cat.png",
+            mime_type="image/png",
+            data=b"image-bytes",
+        )
+
+        contents, _ = bot._build_request(
+            message="what was in the image?",
+            history=[Message(Message.Role.USER, "", [attachment])],
+        )
+
+        self.assertEqual(contents[0].role, "user")
+        self.assertEqual(contents[0].parts[0].inline_data.mime_type, "image/png")
 
     def test_init_uses_google_genai_client(self) -> None:
         Gemini(api_key="test-key", model="gemini-2.5-flash")
@@ -130,6 +164,32 @@ class GeminiTest(unittest.TestCase):
 
         self.assertIsInstance(bot, OpenAI)
         self.assertEqual(bot.model, "gpt-test")
+
+    def test_openai_message_to_dict_uses_multimodal_image_content(self) -> None:
+        with patch("src.base.models.openai.OpenAI"):
+            bot = OpenAI(api_key="test-key", model="gpt-test")
+
+        message = Message(
+            Message.Role.USER,
+            "describe this",
+            [Attachment("cat.png", "image/png", b"image-bytes")],
+        )
+
+        self.assertEqual(
+            bot.message_to_dict(message),
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,aW1hZ2UtYnl0ZXM="
+                        },
+                    },
+                ],
+            },
+        )
 
     def test_create_bot_rejects_unknown_channel(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unsupported channel"):

@@ -24,9 +24,9 @@ def strip_context(messages: List[Message]) -> List[Message]:
         content = _THINKING_RE.sub("", content)
         content = _OPEN_THINKING_RE.sub("", content)
         content = content.strip()
-        if not content:
+        if not content and not msg.attachments:
             content = "[content removed]"
-        result.append(Message(msg.role, content))
+        result.append(Message(msg.role, content, msg.attachments))
     return result
 
 

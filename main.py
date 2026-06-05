@@ -13,10 +13,32 @@ CONTINUE_PROMPT = (
     "Please continue from where you left off. Do not repeat what you have already "
     "said, and ensure the flow remains consistent with the previous part."
 )
+IMAGE_FILE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 
 def rerun_app():
     st.rerun()
+
+
+def parse_chat_input(user_input: typing.Any) -> tuple[str, list[api.Attachment]]:
+    if isinstance(user_input, str):
+        return user_input, []
+
+    prompt = getattr(user_input, "text", "") or ""
+    files = getattr(user_input, "files", []) or []
+    attachments: list[api.Attachment] = []
+    for file in files:
+        mime_type = getattr(file, "type", "") or "application/octet-stream"
+        if mime_type not in IMAGE_FILE_TYPES:
+            continue
+        attachments.append(
+            api.Attachment(
+                filename=getattr(file, "name", "image"),
+                mime_type=mime_type,
+                data=file.getvalue(),
+            )
+        )
+    return prompt, attachments
 
 
 def init_session() -> Session:
@@ -175,6 +197,8 @@ def init_state():
         st.session_state["debug_info"] = ""
     if not st.session_state.get("continue_last_assistant"):
         st.session_state["continue_last_assistant"] = False
+    if not st.session_state.get("prompt_attachments"):
+        st.session_state["prompt_attachments"] = []
 
 
 def show_sidebar(session: Session) -> None:
@@ -211,18 +235,24 @@ def chat_container(session: Session) -> None:
         rerun_app()
 
     if user_input:
-        if user_input.startswith("/"):
+        prompt, attachments = parse_chat_input(user_input)
+        if prompt.startswith("/") and not attachments:
             st.session_state["debug_info"] = process_command(
-                session=session, command=user_input
+                session=session, command=prompt
             )
             rerun_app()
-        else:
-            st.session_state["prompt"] = user_input
+        elif prompt or attachments:
+            st.session_state["prompt"] = prompt
+            st.session_state["prompt_attachments"] = attachments
             rerun_app()
 
-    if not user_input and st.session_state.get("prompt"):
+    if not user_input and (
+        st.session_state.get("prompt") or st.session_state.get("prompt_attachments")
+    ):
         prompt: str = st.session_state["prompt"]
+        attachments = list(st.session_state.get("prompt_attachments", []))
         st.session_state["prompt"] = ""
+        st.session_state["prompt_attachments"] = []
         append_to_last_assistant = continuing_message is not None
         st.session_state["continue_last_assistant"] = False
         if append_to_last_assistant:
@@ -231,12 +261,17 @@ def chat_container(session: Session) -> None:
                 render=True,
             )
         else:
-            window.user_message.render(api.Message.Role.USER.value, prompt)
+            window.user_message.render(
+                api.Message.Role.USER.value,
+                prompt,
+                attachments,
+            )
         st.session_state["running"] = True
         try:
             window.ai_message_stream_text.write_append(
                 session.chat(
                     prompt=prompt,
+                    attachments=attachments,
                     append_to_last_assistant=append_to_last_assistant,
                 )
             )
