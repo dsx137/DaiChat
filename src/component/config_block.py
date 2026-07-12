@@ -238,10 +238,11 @@ class ConfigBlock(Component):
                     st.toast("Credentials saved", icon="✅")
                     st.rerun()
 
-    def render_preset_and_mods(self, data: dict) -> tuple[str, list[str], bool, bool]:
+    def render_preset_and_mods(self, data: dict) -> tuple[str, list[str], bool, bool, bool]:
         preset_text_input = self.empty()
         streaming_toggle = self.empty()
         thinking_toggle = self.empty()
+        dice_toggle = self.empty()
 
         data["preset_text"] = preset_text_input.text_area(
             label="Enter your preset text:",
@@ -276,11 +277,17 @@ class ConfigBlock(Component):
             value=data.get("thinking_enabled", False),
         )
 
+        data["dice_enabled"] = dice_toggle.checkbox(
+            label="启用跑团骰子 (Function Calling)",
+            value=data.get("dice_enabled", False),
+        )
+
         return (
             data.get("preset_text", ""),
             selected_mods,
             data.get("streaming_enabled", True),
             data.get("thinking_enabled", False),
+            data.get("dice_enabled", False),
         )
 
     def create_session(

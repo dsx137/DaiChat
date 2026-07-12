@@ -2,7 +2,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+import httpx
+from google.genai import _api_client, errors
+
 from src.base.api import Attachment, Message
+from src.base.google_genai_compat import install_sse_comment_filter
 from src.base.models import Gemini, OpenAI, create_bot, _normalize_gemini_sdk_base_url
 
 
@@ -124,7 +128,11 @@ class GeminiTest(unittest.TestCase):
     def test_chat_uses_sdk_generate_content(self) -> None:
         bot = Gemini(api_key="test-key")
         self.client.models.generate_content.return_value = types.SimpleNamespace(
-            text="hello"
+            candidates=[types.SimpleNamespace(
+                content=types.SimpleNamespace(
+                    parts=[types.SimpleNamespace(text="hello")]
+                )
+            )]
         )
 
         response = bot.chat("hi", system="system")
@@ -151,6 +159,24 @@ class GeminiTest(unittest.TestCase):
 
         self.assertEqual(chunks, ["a", "b"])
         self.client.models.generate_content_stream.assert_called_once()
+
+    def test_sse_comment_filter_skips_heartbeat_and_keeps_valid_json(self) -> None:
+        install_sse_comment_filter()
+        response = httpx.Response(
+            200,
+            content=b': keep-alive\n\ndata: {"text": "continued"}\n\n',
+        )
+        http_response = _api_client.HttpResponse(headers={}, response_stream=response)
+
+        self.assertEqual(list(http_response.segments()), [{"text": "continued"}])
+
+    def test_sse_comment_filter_keeps_non_comment_parse_errors(self) -> None:
+        install_sse_comment_filter()
+        response = httpx.Response(200, content=b"not-json\n")
+        http_response = _api_client.HttpResponse(headers={}, response_stream=response)
+
+        with self.assertRaises(errors.UnknownApiResponseError):
+            list(http_response.segments())
 
     def test_create_bot_dispatches_gemini_channel(self) -> None:
         bot = create_bot(channel="gemini", api_key="test-key", model="gemini-pro")

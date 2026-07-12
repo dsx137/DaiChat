@@ -8,7 +8,7 @@ class _FakeBot(Bot):
     def __init__(self) -> None:
         self.received_attachments = None
 
-    def chat(self, message, system="", history=None, attachments=None):
+    def chat(self, message, system="", history=None, attachments=None, tools=None):
         self.received_attachments = list(attachments or [])
         return Message(Message.Role.ASSISTANT, "ok")
 

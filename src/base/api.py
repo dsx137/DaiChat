@@ -1,5 +1,5 @@
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -34,6 +34,14 @@ class Message:
         return f"{self.role.value}: {self.content}"
 
 
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict
+    executor: typing.Callable[[dict], str]
+
+
 class Bot:
 
     def message_to_dict(self, message: Message) -> typing.Dict:
@@ -45,6 +53,7 @@ class Bot:
         system: str = "",
         history: typing.Iterable[Message] = None,
         attachments: typing.Iterable[Attachment] = None,
+        tools: typing.Iterable["Tool"] = None,
     ) -> Message:
         pass
 
@@ -54,5 +63,6 @@ class Bot:
         system: str = "",
         history: typing.Iterable[Message] = None,
         attachments: typing.Iterable[Attachment] = None,
+        tools: typing.Iterable["Tool"] = None,
     ) -> typing.Generator[str, None, None]:
         pass

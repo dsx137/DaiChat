@@ -4,7 +4,7 @@ import datetime
 import typing
 import re
 import streamlit as st
-from .base.api import Attachment, Message, Bot
+from .base.api import Attachment, Message, Bot, Tool
 from .misc import util, smooth
 from .misc.retry import DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY, RetryContext, retry
 from streamlit.delta_generator import DeltaGenerator
@@ -32,6 +32,7 @@ class Session:
         streaming_enabled: bool = True,
         stream_max_retries: int = DEFAULT_MAX_RETRIES,
         stream_retry_delay: float = DEFAULT_RETRY_DELAY,
+        tools: typing.List[Tool] = None,
         **_: typing.Any,
     ) -> None:
         self.bot = bot
@@ -48,6 +49,7 @@ class Session:
         self.streaming_enabled = streaming_enabled
         self.stream_max_retries = max(stream_max_retries, 0)
         self.stream_retry_delay = max(stream_retry_delay, 0.0)
+        self.tools: typing.List[Tool] = list(tools or [])
 
     def trim_history(self) -> None:
         while self.history_max_len and len(self.history) > self.history_max_len * 2:
@@ -67,6 +69,7 @@ class Session:
                 history=util.strip_context(self.preset + self.history),
                 system=self.system,
                 attachments=attachments,
+                tools=self.tools or None,
             )
             try:
                 first_chunk = next(stream)
@@ -118,6 +121,7 @@ class Session:
                 history=util.strip_context(self.preset + self.history),
                 system=self.system,
                 attachments=attachments,
+                tools=self.tools or None,
             )
             if not reply or not reply.content:
                 raise RuntimeError("Empty response from chat")

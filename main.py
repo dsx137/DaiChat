@@ -8,10 +8,13 @@ from src.mod import apply_mods
 from src.component.chat_block import ChatBlock
 from src.component.config_block import ConfigBlock
 from src.component.model_switch_block import ModelSwitchBlock
+from src import tools
 
 CONTINUE_PROMPT = (
+    '<template id="hiddenContent-ctn">'
     "Please continue from where you left off. Do not repeat what you have already "
     "said, and ensure the flow remains consistent with the previous part."
+    "</template>"
 )
 IMAGE_FILE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
@@ -41,11 +44,76 @@ def parse_chat_input(user_input: typing.Any) -> tuple[str, list[api.Attachment]]
     return prompt, attachments
 
 
-def init_session() -> Session:
+def _build_session(
+    cfg: ConfigBlock,
+    platforms: dict,
+    platform_names: list[str],
+    data: dict,
+) -> Session | None:
+    selected_platform_name, selected_model = cfg.render_platform_selector(
+        platforms, platform_names, data
+    )
+    cfg.render_management_panel(platforms, platform_names, selected_platform_name, data)
+    preset_text, selected_mods, streaming_enabled, thinking_enabled, dice_enabled = (
+        cfg.render_preset_and_mods(data)
+    )
+
+    start_button = st.empty()
+    if not start_button.button("Start", type="primary", key="start_btn"):
+        return None
+    start_button.empty()
+
+    if not preset_text:
+        st.error("Please enter preset text")
+        return None
+
+    platform_config = platforms.get(selected_platform_name, {})
+    api_key = platform_config.get("api_key", "")
+    if not api_key:
+        st.error("API Key is required")
+        return None
+    if not selected_model:
+        st.error("Please select a model")
+        return None
+
+    preset_with_mods = apply_mods(preset_text, selected_mods if selected_mods else [])
+
+    bot = models.create_bot(
+        channel=platform_config.get("channel", "openai"),
+        api_key=api_key,
+        model=selected_model,
+        base_url=platform_config.get("base_url", ""),
+        thinking_enabled=thinking_enabled,
+    )
+
+    session = Session(
+        bot=bot,
+        nickname="Canti",
+        streaming_enabled=streaming_enabled,
+        tools=[tools.ROLL_DICE_TOOL] if dice_enabled else [],
+    )
+
+    cfg._save_data(data)
+
+    st.session_state["session"] = session
+    st.session_state["streaming_enabled"] = streaming_enabled
+    st.session_state["runtime_platform"] = selected_platform_name
+    st.session_state["runtime_model"] = selected_model
+    st.session_state["runtime_thinking_enabled"] = thinking_enabled
+    st.session_state["runtime_streaming_enabled"] = streaming_enabled
+    st.session_state["dice_enabled"] = dice_enabled
+
+    for msg in session.process_preset(preset_with_mods):
+        st.toast(msg if msg else "None")
+
+    cfg._save_data(data)
+    return session
+
+
+def init_session() -> Session | None:
     if "session" not in st.session_state:
         cfg = ConfigBlock()
         data = cfg._load_data()
-
         platforms = data.get("platforms", {})
         platform_names = list(platforms.keys())
 
@@ -53,15 +121,9 @@ def init_session() -> Session:
             st.warning("No platforms configured. Please add a platform to get started.")
             st.divider()
             st.write("**Add First Platform**")
-            new_platform_name = st.text_input(
-                "Platform Name", key="new_platform_name_initial"
-            )
-            new_channel = st.selectbox(
-                "Channel", options=models.CHANNELS, key="new_channel_initial"
-            )
-            if st.button(
-                "Add Platform", key="add_platform_btn_initial", type="primary"
-            ):
+            new_platform_name = st.text_input("Platform Name", key="new_platform_name_initial")
+            new_channel = st.selectbox("Channel", options=models.CHANNELS, key="new_channel_initial")
+            if st.button("Add Platform", key="add_platform_btn_initial", type="primary"):
                 if new_platform_name:
                     platforms[new_platform_name] = {
                         "channel": new_channel,
@@ -77,68 +139,9 @@ def init_session() -> Session:
                     st.error("Please enter a platform name")
             return None
 
-        selected_platform_name, selected_model = cfg.render_platform_selector(
-            platforms, platform_names, data
-        )
-        cfg.render_management_panel(
-            platforms, platform_names, selected_platform_name, data
-        )
-        preset_text, selected_mods, streaming_enabled, thinking_enabled = (
-            cfg.render_preset_and_mods(data)
-        )
-
-        start_button = st.empty()
-
-        if not start_button.button("Start", type="primary", key="start_btn"):
+        session = _build_session(cfg, platforms, platform_names, data)
+        if session is None:
             return None
-        start_button.empty()
-
-        if not preset_text:
-            st.error("Please enter preset text")
-            return None
-
-        preset_with_mods = apply_mods(
-            preset_text, selected_mods if selected_mods else []
-        )
-
-        platform_config = platforms.get(selected_platform_name, {})
-        api_key = platform_config.get("api_key", "")
-
-        cfg._save_data(data)
-
-        if not api_key:
-            st.error("API Key is required")
-            return None
-        if not selected_model:
-            st.error("Please select a model")
-            return None
-
-        bot = models.create_bot(
-            channel=platform_config.get("channel", "openai"),
-            api_key=api_key,
-            model=selected_model,
-            base_url=platform_config.get("base_url", ""),
-            thinking_enabled=thinking_enabled,
-        )
-        session = Session(
-            bot=bot,
-            nickname="Canti",
-            streaming_enabled=streaming_enabled,
-        )
-        st.session_state["session"] = session
-        st.session_state["streaming_enabled"] = streaming_enabled
-        st.session_state["runtime_platform"] = selected_platform_name
-        st.session_state["runtime_model"] = selected_model
-        st.session_state["runtime_thinking_enabled"] = thinking_enabled
-        st.session_state["runtime_streaming_enabled"] = streaming_enabled
-
-        for i in typing.cast(Session, st.session_state["session"]).process_preset(
-            preset_with_mods
-        ):
-            st.toast(i if i else "None")
-
-        cfg._save_data(data)
-
         st.rerun()
 
     session = typing.cast(Session, st.session_state["session"])
@@ -169,9 +172,8 @@ def process_command(session: Session, command: str) -> str:
         case ["/back"]:
             if len(session.history) < 2:
                 return "Chat history too short to go back."
-            else:
-                session.history = session.history[:-2]
-                return "Chat history back."
+            session.history = session.history[:-2]
+            return "Chat history back."
         case ["/reply", *content]:
             if len(session.history) < 2:
                 return "Chat history too short."
@@ -189,16 +191,16 @@ def process_command(session: Session, command: str) -> str:
 
 
 def init_state():
-    if not st.session_state.get("running"):
-        st.session_state["running"] = False
-    if not st.session_state.get("prompt"):
-        st.session_state["prompt"] = ""
-    if not st.session_state.get("debug_info"):
-        st.session_state["debug_info"] = ""
-    if not st.session_state.get("continue_last_assistant"):
-        st.session_state["continue_last_assistant"] = False
-    if not st.session_state.get("prompt_attachments"):
-        st.session_state["prompt_attachments"] = []
+    defaults = {
+        "running": False,
+        "prompt": "",
+        "debug_info": "",
+        "continue_last_assistant": False,
+        "prompt_attachments": [],
+    }
+    for key, value in defaults.items():
+        if not st.session_state.get(key):
+            st.session_state[key] = value
 
 
 def show_sidebar(session: Session) -> None:
@@ -237,9 +239,7 @@ def chat_container(session: Session) -> None:
     if user_input:
         prompt, attachments = parse_chat_input(user_input)
         if prompt.startswith("/") and not attachments:
-            st.session_state["debug_info"] = process_command(
-                session=session, command=prompt
-            )
+            st.session_state["debug_info"] = process_command(session=session, command=prompt)
             rerun_app()
         elif prompt or attachments:
             st.session_state["prompt"] = prompt
@@ -256,16 +256,9 @@ def chat_container(session: Session) -> None:
         append_to_last_assistant = continuing_message is not None
         st.session_state["continue_last_assistant"] = False
         if append_to_last_assistant:
-            window.ai_message_stream_text.set_text(
-                continuing_message.content,
-                render=True,
-            )
+            window.ai_message_stream_text.set_text(continuing_message.content, render=True)
         else:
-            window.user_message.render(
-                api.Message.Role.USER.value,
-                prompt,
-                attachments,
-            )
+            window.user_message.render(api.Message.Role.USER.value, prompt, attachments)
         st.session_state["running"] = True
         try:
             window.ai_message_stream_text.write_append(

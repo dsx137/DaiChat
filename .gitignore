@@ -137,3 +137,5 @@ cython_debug/
 data.json*
 
 mods/
+.playwright-mcp
+.sisyphus

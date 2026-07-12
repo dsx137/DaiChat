@@ -4,6 +4,7 @@ import threading
 import time
 import typing
 
+
 duration = 0.5
 
 
@@ -24,6 +25,24 @@ def smooth_println(
 ) -> None:
     smooth_show(show, message)
     show(end)
+
+
+def _try_get_script_run_ctx() -> typing.Any:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx()
+    except Exception:
+        return None
+
+
+def _try_add_script_run_ctx(thread: threading.Thread, ctx: typing.Any) -> None:
+    if ctx is None:
+        return
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx
+        add_script_run_ctx(thread, ctx)
+    except Exception:
+        pass
 
 
 def prefetch_stream(
@@ -61,7 +80,9 @@ def prefetch_stream(
                     if stop_signal.is_set():
                         return
 
+    ctx = _try_get_script_run_ctx()
     thread = threading.Thread(target=producer, daemon=True)
+    _try_add_script_run_ctx(thread, ctx)
     thread.start()
 
     try:
