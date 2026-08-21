@@ -1,21 +1,22 @@
 [project]
-name = "DaiChat"
+name = "daichat-chainlit-demo"
 version = "0.1.0"
-description = "DaiChat"
-readme = "README.md"
-requires-python = ">=3.10, <4.0"
+description = "Chainlit migration demo of the DaiChat chat app"
+authors = [{ name = "dsx137" }]
+license = "AGPL-3.0-only"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "chainlit>=2.11.1,<3.0.0",
+    "openai==1.109.1",
+    "anthropic==0.122.0",
+    "google-genai==2.14.0",
+    "anyio>=4.10.0,<5.0.0",
+    "pydantic>=2.11.7,<3.0.0",
+]
 
 [tool.poetry]
-name = "DaiChat"
-version = "0.0.0"
-description = "DaiChat"
-authors = ["dsx137"]
-license = "AGPLv3"
+package-mode = false
 
-[tool.poetry.dependencies]
-python = ">=3.10, <4.0"
-streamlit = "^1.41.1"
-python-dotenv = "^1.0.1"
-openai = "^1.58.1"
-pandas = "^2.2.3"
-google-genai = "^2.0.1"
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

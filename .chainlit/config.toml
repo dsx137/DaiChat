@@ -1,0 +1,9 @@
+[features]
+unsafe_allow_html = true
+
+[UI]
+name = "DaiChat"
+custom_css = "/public/scrollbar.css"
+
+[meta]
+generated_by = "2.11.1"
