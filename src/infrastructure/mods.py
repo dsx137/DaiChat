@@ -4,8 +4,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 import yaml
 
 
@@ -29,6 +30,30 @@ class BackendEntry:
     description: str = ""
 
 
+class RawModPart(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: Literal["raw"]
+    content: str = Field(min_length=1)
+
+
+class ProgressiveModPart(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: Literal["progressive"]
+    name: str = Field(min_length=1)
+    desc: str = Field(min_length=1)
+    content: tuple["ModPart", ...]
+
+
+ModPart: TypeAlias = Annotated[
+    RawModPart | ProgressiveModPart,
+    Field(discriminator="type"),
+]
+ProgressiveModPart.model_rebuild()
+_MOD_PART_ADAPTER = TypeAdapter(ModPart)
+
+
 class ModAccessError(Exception):
     def __init__(self, backend_id: str, path: str, reason: str) -> None:
         self.backend_id = backend_id
@@ -42,33 +67,22 @@ class ModAccessError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _BackendResource:
-    identifier: str
-    name: str
-    description: str
-    kind: str
-    content: str = ""
-    children: tuple[_BackendResource, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
 class BackendCatalog:
     entries: tuple[BackendEntry, ...]
-    _resources: Mapping[str, _BackendResource]
+    _resources: Mapping[str, ModPart]
 
     def read(self, backend_id: str, *, path: str = "") -> str:
         resource = self._resources.get(backend_id)
         if resource is None:
             raise ModAccessError(backend_id, path, "resource is not selected")
-        target = _resource_at(resource, path.split("/") if path else ())
+        try:
+            parts = _path_parts(path)
+        except ValueError as error:
+            raise ModAccessError(backend_id, path, str(error)) from None
+        target = _resource_at(resource, parts)
         if target is None:
             raise ModAccessError(backend_id, path, "section was not found")
-        if target.kind == "raw":
-            return target.content
-        return "\n".join(
-            f"- {child.name}: {child.description}".rstrip(": ")
-            for child in target.children
-        )
+        return _render_part(target)
 
 
 def replace_placeholder(text: str, values: Mapping[str, str]) -> str:
@@ -100,16 +114,22 @@ def expand_frontend_mods(mods: Mapping[str, Mod], selected: tuple[str, ...] | li
 
 
 def build_backend_catalog(directory: Path, selected: tuple[str, ...] | list[str]) -> BackendCatalog:
-    resources: dict[str, _BackendResource] = {}
+    resources: dict[str, ModPart] = {}
     entries: list[BackendEntry] = []
     for identifier in selected:
         path = directory / identifier
         if not path.is_file():
             continue
         raw = _load_file(path)
-        resource = _resource_from_value(identifier, raw)
+        resource = _MOD_PART_ADAPTER.validate_python(raw)
         resources[identifier] = resource
-        entries.append(BackendEntry(identifier, resource.name, resource.description))
+        match resource:
+            case RawModPart():
+                entries.append(BackendEntry(identifier, identifier))
+            case ProgressiveModPart(name=name, desc=description):
+                entries.append(BackendEntry(identifier, name, description))
+            case unreachable:
+                raise AssertionError(f"Unknown mod part: {unreachable!r}")
     return BackendCatalog(tuple(entries), resources)
 
 
@@ -125,26 +145,68 @@ def _content(value: YamlValue) -> str:
     return yaml.safe_dump(value, allow_unicode=True, sort_keys=False).strip()
 
 
-def _resource_from_value(identifier: str, value: YamlValue) -> _BackendResource:
-    if isinstance(value, str):
-        return _BackendResource(identifier, identifier, "", "raw", value)
-    if not isinstance(value, Mapping):
-        return _BackendResource(identifier, identifier, "", "raw", _content(value))
-    name = str(value.get("name", identifier))
-    description = str(value.get("desc", value.get("description", "")))
-    kind = str(value.get("type", "raw"))
-    if kind == "raw":
-        return _BackendResource(identifier, name, description, kind, _content(value.get("content", "")))
-    content = value.get("content", [])
-    children = tuple(
-        _resource_from_value(str(index), child)
-        for index, child in enumerate(content if isinstance(content, list) else [])
-    )
-    return _BackendResource(identifier, name, description, kind, children=children)
+def _path_parts(path: str) -> tuple[str, ...]:
+    if not path:
+        return ()
+    if "\\" in path or "\x00" in path:
+        raise ValueError("unsafe path")
+    parts = tuple(path.split("/"))
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("unsafe path")
+    return parts
 
 
-def _resource_at(resource: _BackendResource, parts: tuple[str, ...]) -> _BackendResource | None:
+def _resource_at(resource: ModPart, parts: tuple[str, ...]) -> ModPart | None:
     if not parts:
         return resource
-    next_resource = next((child for child in resource.children if child.name == parts[0]), None)
-    return _resource_at(next_resource, parts[1:]) if next_resource is not None else None
+    match resource:
+        case RawModPart():
+            return None
+        case ProgressiveModPart(content=children):
+            segment = parts[0]
+            if segment.isascii() and segment.isdecimal():
+                index = int(segment)
+                next_resource = children[index] if index < len(children) else None
+            else:
+                next_resource = next(
+                    (
+                        child
+                        for child in children
+                        if _child_name_matches(child, segment)
+                    ),
+                    None,
+                )
+            return _resource_at(next_resource, parts[1:]) if next_resource is not None else None
+        case unreachable:
+            raise AssertionError(f"Unknown mod part: {unreachable!r}")
+
+
+def _child_name_matches(child: ModPart, segment: str) -> bool:
+    match child:
+        case RawModPart():
+            return False
+        case ProgressiveModPart(name=name):
+            return name.casefold() == segment.casefold()
+        case unreachable:
+            raise AssertionError(f"Unknown mod part: {unreachable!r}")
+
+
+def _render_part(part: ModPart) -> str:
+    match part:
+        case RawModPart(content=content):
+            return content
+        case ProgressiveModPart(name=name, desc=description, content=children):
+            lines = [f"{name}: {description}".rstrip(": ")]
+            for child in children:
+                match child:
+                    case RawModPart(content=content):
+                        lines.append(content)
+                    case ProgressiveModPart(name=child_name, desc=child_description):
+                        lines.append(
+                            f"- {child_name}: {child_description}".rstrip(": ")
+                        )
+                    case unreachable:
+                        raise AssertionError(f"Unknown mod part: {unreachable!r}")
+            return "\n".join(lines)
+        case unreachable:
+            raise AssertionError(f"Unknown mod part: {unreachable!r}")

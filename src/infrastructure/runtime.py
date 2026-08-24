@@ -21,6 +21,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
+from src.core.backend_context import FactUpdate
 from src.core.turns import PatchOperation
 from src.infrastructure.config import (
     BACKEND_MODS_PATH,
@@ -38,12 +39,21 @@ from src.infrastructure.mods import (
 )
 
 ContextFact = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_ASSEMBLER_INSTRUCTIONS = (
+    "Maintain the relevant facts with add, update, and delete operations. "
+    "Facts not named by a delete or update remain unchanged. "
+    "Set done=true when there is nothing more to operate."
+)
 
 
 class AssemblerContext(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    facts: tuple[ContextFact, ...]
+    facts: tuple[ContextFact, ...] | None = None
+    add: tuple[ContextFact, ...] = ()
+    update: tuple[FactUpdate, ...] = ()
+    delete: tuple[ContextFact, ...] = ()
+    done: bool = False
 
 
 class ScriberPatchList(BaseModel):
@@ -57,7 +67,7 @@ class StageAgents:
     assembler: Agent[BackendCatalog, AssemblerContext] | None
     chatter: Agent[None, str]
     scriber: Agent[BackendCatalog, ScriberPatchList] | None
-    compactor: Agent[None, str]
+    compactor: Agent[None, str] | None
     assembler_limits: UsageLimits
     chatter_limits: UsageLimits
     scriber_limits: UsageLimits
@@ -182,7 +192,7 @@ def build_stage_agents(
                     backend_model,
                     deps_type=BackendCatalog,
                     output_type=AssemblerContext,
-                    instructions=(backend_preset, _catalog_instructions),
+                    instructions=(backend_preset, _ASSEMBLER_INSTRUCTIONS, _catalog_instructions),
                     model_settings=compactor_settings,
                     tools=(read_backend_mod,),
                     toolsets=(),
@@ -212,14 +222,18 @@ def build_stage_agents(
                 if backend_agents_enabled
                 else None
             ),
-            compactor=Agent(
-                backend_model,
-                deps_type=type(None),
-                output_type=str,
-                instructions=backend_preset if backend_agents_enabled else (),
-                model_settings=compactor_settings,
-                tools=(),
-                toolsets=(),
+            compactor=(
+                Agent(
+                    backend_model,
+                    deps_type=type(None),
+                    output_type=str,
+                    instructions=backend_preset,
+                    model_settings=compactor_settings,
+                    tools=(),
+                    toolsets=(),
+                )
+                if backend_agents_enabled
+                else None
             ),
             assembler_limits=UsageLimits(request_limit=64),
             chatter_limits=UsageLimits(request_limit=1, tool_calls_limit=0),

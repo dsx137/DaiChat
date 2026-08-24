@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from src.core.chat import Attachment, ChatSession, Role
+from src.core.chat import Attachment, ChatSession
 
 CONTINUE_PROMPT = (
     '<template id="hiddenContent-ctn">'
@@ -75,7 +75,7 @@ class CommandResult:
     debug_output: str | None = None
 
 
-def process_command(
+async def process_command(
     session: ChatSession, command: str, verbose: bool = False
 ) -> CommandResult:
     parts = command.split()
@@ -85,23 +85,20 @@ def process_command(
             session.nickname = " ".join(nickname)
             return CommandResult(message=f"Nickname changed to {session.nickname}.")
         case ["/clear"]:
-            session.clear_history()
+            await session.clear_history()
             return CommandResult(message="Chat history cleared.")
         case ["/nmp"]:
-            # "nmp" = no model prefix: clear preset assistant messages so the model replies
-            # without prepending its persona prefix (e.g. "As [nickname], ...").
-            for message in session.preset:
-                if message.role is Role.ASSISTANT:
-                    message.content = "get"
+            session.disable_model_prefix()
             return CommandResult(message="Done.")
         case ["/back"]:
-            if not session.go_back():
+            if not await session.go_back():
                 return CommandResult(message="Chat history too short to go back.")
             return CommandResult(message="Chat history back.")
         case ["/reply", *content]:
-            if not session.replace_reply(" ".join(content)):
+            result = await session.replace_reply(" ".join(content))
+            if not result.changed:
                 return CommandResult(message="Chat history too short.")
-            return CommandResult(message="Reply changed.")
+            return CommandResult(message=result.warning or "Reply changed.")
         case ["/handoff"]:
             return CommandResult(
                 generation=GenerationIntent("send", f"{command_name}\n{HANDOFF_PROMPT}")
@@ -121,7 +118,7 @@ def process_command(
         case ["/debug", "history"]:
             history = "\n".join(
                 f"{message.role.value}: {message.content}"
-                for message in session.history
+                for message in session.conversation.messages()
             )
             return CommandResult(
                 message="History written to data/debug.log.",

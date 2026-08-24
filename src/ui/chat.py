@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import assert_never
 
 import chainlit as cl
 from chainlit.context import context
@@ -78,32 +79,70 @@ async def render_events(
 ) -> None:
     stack = AsyncExitStack()
     step: cl.Step | None = None
+    step_kind: str | None = None
     previous_steps = len(block.steps)
     try:
         async for event in events:
-            if event.kind != "thinking" and step is not None:
-                await stack.aclose()
-                stack = AsyncExitStack()
-                step = None
             match event.kind:
                 case "text":
+                    if step is not None:
+                        await stack.aclose()
+                        stack = AsyncExitStack()
+                        step = None
+                        step_kind = None
                     if not block.sent:
                         await block.message.send()
                         block.sent = True
                     await block.message.stream_token(event.content)
                 case "thinking":
-                    if step is None:
+                    if step_kind != "thinking":
+                        if step is not None:
+                            await stack.aclose()
+                            stack = AsyncExitStack()
                         step = await stack.enter_async_context(
                             cl.Step(name="思考", type="llm", show_input=False)
                         )
                         block.steps.append(step)
+                        step_kind = "thinking"
+                    await step.stream_token(event.content)
+                case "step_start":
+                    if step is not None:
+                        await stack.aclose()
+                        stack = AsyncExitStack()
+                    step = await stack.enter_async_context(
+                        cl.Step(name=event.content, type="tool", show_input=False)
+                    )
+                    block.steps.append(step)
+                    step_kind = "stage"
+                case "step_output":
+                    if step_kind != "stage":
+                        if step is not None:
+                            await stack.aclose()
+                            stack = AsyncExitStack()
+                        step = await stack.enter_async_context(
+                            cl.Step(name="步骤", type="tool", show_input=False)
+                        )
+                        block.steps.append(step)
+                        step_kind = "stage"
                     await step.stream_token(event.content)
                 case "notice":
+                    if step is not None:
+                        await stack.aclose()
+                        stack = AsyncExitStack()
+                        step = None
+                        step_kind = None
                     await cl.Message(
                         content=event.content, type="system_message"
                     ).send()
                 case "warning":
+                    if step is not None:
+                        await stack.aclose()
+                        stack = AsyncExitStack()
+                        step = None
+                        step_kind = None
                     await toast(event.content, "warning")
+                case unreachable:
+                    assert_never(unreachable)
     except BaseException:
         await stack.aclose()
         stack = AsyncExitStack()

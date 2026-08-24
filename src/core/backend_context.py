@@ -11,6 +11,12 @@ _MAX_HISTORY_MESSAGES = 32
 _MAX_MESSAGE_CHARS = 4_000
 
 
+@dataclass(frozen=True, slots=True)
+class FactUpdate:
+    old: str
+    new: str
+
+
 @dataclass(slots=True)
 class BackendContext:
     conversation_history: tuple[dict[str, str], ...] = ()
@@ -63,6 +69,33 @@ class BackendContext:
         self.retrieved_facts = tuple(
             dict.fromkeys(fact.strip() for fact in facts if fact.strip())
         )
+
+    def apply_fact_changes(
+        self,
+        additions: Sequence[str] = (),
+        updates: Sequence[FactUpdate] = (),
+        deletions: Sequence[str] = (),
+    ) -> None:
+        facts = list(self.retrieved_facts)
+        for update in updates:
+            old = update.old.strip()
+            new = update.new.strip()
+            if not old or not new:
+                continue
+            try:
+                index = facts.index(old)
+            except ValueError:
+                continue
+            if new in facts and facts.index(new) != index:
+                facts.pop(index)
+            else:
+                facts[index] = new
+        for deletion in deletions:
+            fact = deletion.strip()
+            if fact:
+                facts = [current for current in facts if current != fact]
+        facts.extend(addition.strip() for addition in additions if addition.strip())
+        self.replace_facts(facts)
 
     def reset(self) -> None:
         self.conversation_history = ()

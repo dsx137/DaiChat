@@ -129,6 +129,29 @@ class DeterministicProjectionTests(unittest.TestCase):
         self.assertEqual(transaction.raw_history[0].attachments, (attachment,))
         self.assertIs(transaction.raw_history[0].attachments[0], attachment)
 
+    def test_transaction_snapshot_restores_facts(self) -> None:
+        conversation = Conversation(lambda: TurnId("turn-1"))
+        turn_id = conversation.append_user("USER")
+        conversation.append_assistant(turn_id, "ASSISTANT")
+        conversation.record_snapshot(turn_id, ("before",))
+        transaction = snapshot_transaction(conversation)
+
+        conversation.record_snapshot(turn_id, ("after",))
+        restore_transaction(conversation, transaction)
+
+        self.assertEqual(conversation.current_facts(), ("before",))
+
+    def test_new_snapshot_without_facts_retains_previous_facts(self) -> None:
+        turn_ids = iter((TurnId("turn-1"), TurnId("turn-2")))
+        conversation = Conversation(turn_ids.__next__)
+        first = conversation.append_user("FIRST")
+        conversation.append_assistant(first, "REPLY")
+        conversation.record_snapshot(first, ("persist",))
+        second = conversation.append_user("SECOND")
+        conversation.append_assistant(second, "REPLY")
+
+        self.assertEqual(conversation.current_facts(), ("persist",))
+
     def test_strip_provider_content_removes_closed_and_open_hidden_templates(self) -> None:
         closed = 'keep<template id="hiddenContent-closed">secret</template>after'
         open_template = 'keep<template id="hiddenContent-open">secret'

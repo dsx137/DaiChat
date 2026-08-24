@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
 )
 
 from src.core.backend_context import BackendContext
+from src.core.agent_trace import format_agent_trace
 from src.core.messages import Attachment, Message, Role
 from src.core.turns import TurnId, UserTurn
 
@@ -250,7 +251,7 @@ class ChatSession:
         self._backend_context.reset()
         self._backend_context.replace_facts(self.conversation.current_facts())
         self.conversation.replace_assistant(turn_id, content)
-        warning = await self._scribe_full_turn(turn_id, content)
+        warning, _ = await self._scribe_full_turn(turn_id, content)
         return MutationResult(True, warning)
 
     async def compact(self, retention: int) -> MutationResult:
@@ -272,6 +273,8 @@ class ChatSession:
         runtime = self._runtime
         if runtime is None:
             raise ProviderError("Stage runtime is not configured")
+        if not runtime.backend_agents_enabled or runtime.stage_agents.compactor is None:
+            return MutationResult(False, "History compaction requires backend agents.")
         stages = runtime.stage_agents
         prior_summary = self.conversation.summary
         compacted_turn_ids = tuple(user_turn.turn_id for user_turn, _ in eligible)
@@ -345,6 +348,7 @@ class ChatSession:
         self.conversation.snapshots = retained_snapshots
         self.conversation.state = deepcopy(boundary_state)
         self._backend_context.sync(self.conversation)
+        self._backend_context.replace_facts(self.conversation.current_facts())
         return MutationResult(True, compacted_turn_ids=compacted_turn_ids)
 
     def replacement_user_turn(self, turn_id: TurnId) -> UserTurn | None:
@@ -481,18 +485,32 @@ class ChatSession:
                     and stages.assembler is not None
                     and catalog.entries
                 ):
-                    yield StreamEvent.step_start("��̨������������")
-                    assembler_input = _assembler_input(backend_context)
-                    assembled = await stages.assembler.run(
-                        assembler_input,
-                        deps=catalog,
-                        usage_limits=stages.assembler_limits,
-                    )
-                    backend_context.replace_facts(assembled.output.facts)
-                    assembler_context = AssemblerStateContext(
-                        backend_context.retrieved_facts
-                    )
-                    yield StreamEvent.step_output("�����")
+                    yield StreamEvent.step_start("Assembler")
+                    request_limit = getattr(stages.assembler_limits, "request_limit", None)
+                    assembler_rounds = request_limit if request_limit else 1
+                    for _ in range(assembler_rounds):
+                        assembler_input = _assembler_input(backend_context)
+                        assembled = await stages.assembler.run(
+                            assembler_input,
+                            deps=catalog,
+                            usage_limits=stages.assembler_limits,
+                        )
+                        assembled_output = assembled.output
+                        if assembled_output.facts is not None:
+                            backend_context.replace_facts(assembled_output.facts)
+                        backend_context.apply_fact_changes(
+                            assembled_output.add,
+                            assembled_output.update,
+                            assembled_output.delete,
+                        )
+                        assembler_context = AssemblerStateContext(
+                            backend_context.retrieved_facts
+                        )
+                        yield StreamEvent.step_output(
+                            format_agent_trace("Assembler", assembler_input, assembled)
+                        )
+                        if assembled_output.done:
+                            break
                 projection = project_prompt(
                     ProjectionInput(
                         conversation=projection_conversation,
@@ -534,16 +552,16 @@ class ChatSession:
                 prose_committed = True
                 self.conversation.record_snapshot(turn_id, self._backend_context.retrieved_facts)
                 if continuation_user is not None and runtime.backend_agents_enabled:
-                    yield StreamEvent.step_start("��̨������״̬")
+                    yield StreamEvent.step_start("Scriber")
                     assistant = self.conversation.raw_history[-1]
                     match assistant:
                         case AssistantTurn(content=content):
-                            warning = await self._scribe_full_turn(
+                            warning, trace = await self._scribe_full_turn(
                                 turn_id, content
                             )
                         case unreachable:
                             raise AssertionError(f"Expected assistant turn, got {unreachable}")
-                    yield StreamEvent.step_output(warning or "�����")
+                    yield StreamEvent.step_output(trace or warning or "Scriber completed")
                     if warning is not None:
                         yield StreamEvent.warning(warning)
                 elif (
@@ -551,7 +569,7 @@ class ChatSession:
                     and catalog is not None
                 ):
                     try:
-                        yield StreamEvent.step_start("��̨������״̬")
+                        yield StreamEvent.step_start("Scriber")
                         scriber_input = _scriber_input(self._backend_context)
                         scribed = await stages.scriber.run(
                             scriber_input,
@@ -564,7 +582,9 @@ class ChatSession:
                             current_reply=self.conversation.raw_history[-1].content,
                         )
                         self.conversation.record_snapshot(turn_id)
-                        yield StreamEvent.step_output("�����")
+                        yield StreamEvent.step_output(
+                            format_agent_trace("Scriber", scriber_input, scribed)
+                        )
                     except (GeneratorExit, anyio.get_cancelled_exc_class()):
                         raise
                     except Exception:
@@ -623,29 +643,30 @@ class ChatSession:
 
     async def _scribe_full_turn(
         self, turn_id: TurnId, assistant_content: str
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         from src.core.turns import apply_patch
 
         runtime = self._runtime
         if runtime is None:
             self._backend_context.sync(self.conversation, current_reply=assistant_content)
             self.conversation.record_snapshot(turn_id)
-            return "State update failed; the reply was kept."
+            return "State update failed; the reply was kept.", None
         stages = runtime.stage_agents
         catalog = runtime.backend_catalog
         if not runtime.backend_agents_enabled or stages.scriber is None or catalog is None:
             self._backend_context.sync(self.conversation, current_reply=assistant_content)
             self.conversation.record_snapshot(turn_id)
-            return None
+            return None, None
         state_before_turn = self.conversation.state_before(turn_id)
         self._backend_context.sync(
             self.conversation,
             current_reply=assistant_content,
             state=state_before_turn,
         )
+        scriber_input = _scriber_input(self._backend_context)
         try:
             scribed = await stages.scriber.run(
-                _scriber_input(self._backend_context),
+                scriber_input,
                 deps=catalog,
                 usage_limits=stages.scriber_limits,
             )
@@ -657,11 +678,11 @@ class ChatSession:
         except Exception:
             self._backend_context.sync(self.conversation, current_reply=assistant_content)
             self.conversation.record_snapshot(turn_id)
-            return "State update failed; the reply was kept."
+            return "State update failed; the reply was kept.", None
         self.conversation.state = updated_state
         self._backend_context.sync(self.conversation, current_reply=assistant_content)
         self.conversation.record_snapshot(turn_id)
-        return None
+        return None, format_agent_trace("Scriber", scriber_input, scribed)
 
     def _projection_preset(self) -> str:
         sections: list[str] = []

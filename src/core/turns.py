@@ -278,7 +278,9 @@ class Conversation:
         self, turn_id: TurnId, facts: Sequence[str] | None = None
     ) -> None:
         self._turn_index(turn_id, assistant_only=True)
-        snapshot_facts = tuple(facts) if facts is not None else ()
+        snapshot_facts = (
+            tuple(facts) if facts is not None else self.current_facts()
+        )
         for index, current in enumerate(self.snapshots):
             if current.turn_id == turn_id:
                 self.snapshots[index] = PostTurnSnapshot(

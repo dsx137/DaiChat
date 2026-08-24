@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from src.infrastructure.config import (
+    AppConfig,
+    PlatformConfig,
+    PlatformSettings,
+    SessionSettings,
+    StageSettings,
+    apply_platform_settings,
+    load_config,
+    save_config,
+)
+
+
+class ConfigPersistenceTests(unittest.TestCase):
+    def test_config_round_trip_persists_nested_session(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = AppConfig(
+                platforms={
+                    "primary": PlatformConfig(
+                        channel="openai",
+                        api_key="key",
+                        base_url="https://example.invalid/v1",
+                        models=["model-a"],
+                    )
+                },
+                session=SessionSettings(
+                    frontend=StageSettings(
+                        platform="primary",
+                        model="model-a",
+                        thinking=True,
+                        preset="frontend preset",
+                        mods=["front.py"],
+                    ),
+                    backend=StageSettings(
+                        platform="primary",
+                        model="model-a",
+                        preset="backend preset",
+                        mods=["back.py"],
+                    ),
+                    backend_agents_enabled=False,
+                    nickname="Tester",
+                    streaming=False,
+                ),
+            )
+
+            save_config(config, path)
+
+            self.assertEqual(load_config(path), config)
+
+    def test_save_config_removes_temporary_file_when_fsync_fails(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text("original", encoding="utf-8")
+
+            with patch("src.infrastructure.config.os.fsync", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    save_config(AppConfig(), path)
+
+            self.assertEqual(path.read_text(encoding="utf-8"), "original")
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_add_platform_round_trips_through_persisted_config(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = AppConfig()
+
+            apply_platform_settings(
+                config,
+                PlatformSettings(
+                    admin_action="add",
+                    admin_name=" primary ",
+                    admin_channel="openai",
+                    admin_models=[" model-a ", "model-a", "model-b"],
+                    admin_base_url=" https://example.invalid/v1 ",
+                    admin_api_key=" key ",
+                ),
+            )
+            save_config(config, path)
+
+            self.assertEqual(
+                load_config(path).platforms["primary"],
+                PlatformConfig(
+                    channel="openai",
+                    api_key="key",
+                    base_url="https://example.invalid/v1",
+                    models=["model-a", "model-b"],
+                ),
+            )
+
+    def test_edit_platform_keeps_existing_key_when_key_is_blank(self) -> None:
+        config = AppConfig(
+            platforms={
+                "primary": PlatformConfig(
+                    channel="openai", api_key="existing", models=["model-a"]
+                )
+            }
+        )
+
+        apply_platform_settings(
+            config,
+            PlatformSettings(
+                admin_action="edit",
+                admin_platform="primary",
+                admin_channel="gemini",
+                admin_models=["model-b"],
+                admin_base_url="https://example.invalid/google",
+                admin_api_key="",
+            ),
+        )
+
+        self.assertEqual(
+            config.platforms["primary"],
+            PlatformConfig(
+                channel="gemini",
+                api_key="existing",
+                base_url="https://example.invalid/google",
+                models=["model-b"],
+            ),
+        )
+
+    def test_delete_platform_clears_both_stage_references(self) -> None:
+        config = AppConfig(
+            platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])},
+            session=SessionSettings(
+                frontend=StageSettings(platform="primary", model="model-a"),
+                backend=StageSettings(platform="primary", model="model-a"),
+            ),
+        )
+
+        apply_platform_settings(
+            config,
+            PlatformSettings(
+                admin_action="delete",
+                admin_platform="primary",
+                admin_confirm_delete=True,
+            ),
+        )
+
+        self.assertEqual(config.platforms, {})
+        self.assertEqual(config.session.frontend, StageSettings())
+        self.assertEqual(config.session.backend, StageSettings())

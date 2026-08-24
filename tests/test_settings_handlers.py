@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import anyio
+
+from src.infrastructure.config import (
+    AppConfig,
+    PlatformConfig,
+    SessionSettings,
+    load_config,
+    save_session_settings,
+)
+from src.ui import handlers
+from src.ui.settings import settings_tabs
+
+
+class SettingsHandlerTests(unittest.TestCase):
+    def test_settings_tabs_have_required_labels_and_control_ownership(self) -> None:
+        config = AppConfig(
+            platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
+        )
+
+        tabs = settings_tabs(config)
+
+        self.assertEqual(
+            [(tab.id, tab.label) for tab in tabs],
+            [
+                ("frontend", "前台配置"),
+                ("backend", "后台配置"),
+                ("backend_agents", "是否开启后台agent"),
+                ("platform", "平台管理"),
+            ],
+        )
+        self.assertEqual(
+            {widget.id for widget in tabs[0].inputs},
+            {
+                "nickname",
+                "streaming",
+                "frontend_platform",
+                "frontend_model",
+                "frontend_thinking",
+                "frontend_preset",
+                "frontend_mods",
+            },
+        )
+        self.assertEqual(
+            {widget.id for widget in tabs[1].inputs},
+            {
+                "backend_platform",
+                "backend_model",
+                "backend_thinking",
+                "backend_preset",
+                "backend_mods",
+            },
+        )
+        self.assertEqual(
+            {widget.id for widget in tabs[2].inputs}, {"backend_agents_enabled"}
+        )
+
+    def test_platform_tab_exposes_add_edit_and_delete_controls(self) -> None:
+        config = AppConfig(
+            platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
+        )
+
+        add_tab = settings_tabs(config, {"admin_action": "add"})[3]
+        delete_tab = settings_tabs(
+            config,
+            {"admin_action": "delete", "admin_platform": "primary"},
+        )[3]
+
+        self.assertEqual(add_tab.id, "platform")
+        self.assertTrue(
+            {"admin_name", "admin_channel", "admin_models", "admin_api_key", "admin_base_url"}
+            <= {widget.id for widget in add_tab.inputs}
+        )
+        self.assertIn("admin_confirm_delete", {widget.id for widget in delete_tab.inputs})
+
+    def test_start_chat_loads_and_persists_session_settings(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = AppConfig()
+            user_session = MagicMock()
+            session_values = {}
+            user_session.get.side_effect = lambda key, default=None: session_values.get(
+                key, default
+            )
+            user_session.set.side_effect = session_values.__setitem__
+            chat_settings = MagicMock()
+            chat_settings.send = AsyncMock(return_value={})
+
+            def persist(saved_config: AppConfig, settings: SessionSettings) -> None:
+                save_session_settings(saved_config, settings, path)
+
+            with (
+                patch.object(handlers, "load_config", return_value=config) as load,
+                patch.object(handlers, "save_session_settings", side_effect=persist) as save,
+                patch.object(handlers.cl, "user_session", user_session),
+                patch.object(handlers.cl, "ChatSettings", return_value=chat_settings),
+                patch.object(handlers.ui, "toast", AsyncMock()),
+            ):
+                anyio.run(handlers.start_chat)
+
+            load.assert_called_once_with()
+            save.assert_called_once()
+            self.assertEqual(load_config(path).session, SessionSettings())
+            anyio.run(session_values["session"].aclose)
+
+    def test_edit_settings_loads_config_and_refreshes_platform_form(self) -> None:
+        config = AppConfig(
+            platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
+        )
+        user_session = MagicMock()
+        session_values = {"settings_draft": ("primary", "primary", "edit", "primary")}
+        user_session.get.side_effect = lambda key, default=None: session_values.get(
+            key, default
+        )
+        user_session.set.side_effect = session_values.__setitem__
+        chat_settings = MagicMock()
+        chat_settings.refresh = AsyncMock()
+
+        with (
+            patch.object(handlers, "load_config", return_value=config) as load,
+            patch.object(handlers.cl, "user_session", user_session),
+            patch.object(handlers.cl, "ChatSettings", return_value=chat_settings),
+        ):
+            anyio.run(handlers.edit_settings, {"admin_action": "add"})
+
+        load.assert_called_once_with()
+        chat_settings.refresh.assert_awaited_once()
+        self.assertEqual(session_values["settings_draft"][2], "add")
+
+    def test_update_settings_applies_platform_and_persists_session(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = AppConfig()
+            values = {
+                "admin_action": "add",
+                "admin_name": "primary",
+                "admin_channel": "openai",
+                "admin_models": ["model-a"],
+                "admin_api_key": "key",
+                "frontend_platform": "primary",
+                "frontend_model": "model-a",
+                "backend_agents_enabled": False,
+                "nickname": "Tester",
+            }
+            user_session = MagicMock()
+            session_values = {"config": config}
+            user_session.get.side_effect = lambda key, default=None: session_values.get(
+                key, default
+            )
+            user_session.set.side_effect = session_values.__setitem__
+            chat_settings = MagicMock()
+            chat_settings.refresh = AsyncMock()
+
+            def persist(saved_config: AppConfig, settings: SessionSettings) -> None:
+                save_session_settings(saved_config, settings, path)
+
+            with (
+                patch.object(handlers, "save_session_settings", side_effect=persist) as save,
+                patch.object(handlers.cl, "user_session", user_session),
+                patch.object(handlers.cl, "ChatSettings", return_value=chat_settings),
+            ):
+                anyio.run(handlers.update_settings, values)
+
+            save.assert_called_once()
+            persisted = load_config(path)
+            self.assertEqual(persisted.platforms["primary"].api_key, "key")
+            self.assertEqual(persisted.session.frontend.model, "model-a")
+            self.assertEqual(persisted.session.nickname, "Tester")
+            anyio.run(session_values["session"].aclose)

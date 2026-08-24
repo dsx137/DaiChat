@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from src.core.backend_context import BackendContext
+from src.core.backend_context import BackendContext, FactUpdate
 from src.core.messages import Message, Role
 from src.core.turns import Conversation, Summary
 
@@ -22,6 +22,24 @@ class BackendContextTests(unittest.TestCase):
         context.merge_facts((first, second))
 
         self.assertEqual(context.retrieved_facts, (first, second))
+
+    def test_apply_fact_changes_preserves_omitted_facts_and_applies_crud(self) -> None:
+        context = BackendContext(retrieved_facts=("keep", "rename", "remove"))
+
+        context.apply_fact_changes(
+            ("added",),
+            (FactUpdate("rename", "renamed"),),
+            ("remove",),
+        )
+
+        self.assertEqual(context.retrieved_facts, ("keep", "renamed", "added"))
+
+    def test_apply_fact_changes_updates_deterministically_when_target_collides(self) -> None:
+        context = BackendContext(retrieved_facts=("first", "second", "third"))
+
+        context.apply_fact_changes((), (FactUpdate("first", "third"),), ())
+
+        self.assertEqual(context.retrieved_facts, ("second", "third"))
 
     def test_update_keeps_recent_bounded_conversation_and_reply(self) -> None:
         context = BackendContext()
