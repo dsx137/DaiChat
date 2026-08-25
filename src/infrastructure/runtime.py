@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from threading import Thread
 from typing import Annotated
@@ -78,8 +79,6 @@ class StageAgents:
 class TurnRuntime:
     stage_agents: StageAgents
     backend_catalog: BackendCatalog | None
-    frontend_mods: Mapping[str, str]
-    selected_frontend_mods: tuple[str, ...]
     backend_agents_enabled: bool = True
     frontend_mod_expansion: str = ""
     _close_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False, repr=False)
@@ -258,6 +257,10 @@ def build_runtime(config: AppConfig, settings: SessionSettings) -> TurnRuntime |
 
     stages: StageAgents | None = None
     try:
+        placeholder_values = {
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "nickname": settings.nickname,
+        }
         stages = build_stage_agents(
             frontend_platform=frontend_platform,
             frontend_model_name=settings.frontend.model or "",
@@ -271,19 +274,18 @@ def build_runtime(config: AppConfig, settings: SessionSettings) -> TurnRuntime |
             backend_agents_enabled=settings.backend_agents_enabled,
         )
         catalog = (
-            build_backend_catalog(BACKEND_MODS_PATH, settings.backend.mods)
+            build_backend_catalog(
+                BACKEND_MODS_PATH, settings.backend.mods, placeholder_values
+            )
             if settings.backend_agents_enabled
             else None
         )
-        frontend_mods = discover_frontend_mods(FRONTEND_MODS_PATH)
+        frontend_mods = discover_frontend_mods(
+            FRONTEND_MODS_PATH, placeholder_values
+        )
         return TurnRuntime(
             stage_agents=stages,
             backend_catalog=catalog,
-            frontend_mods={
-                name: mod.content
-                for name, mod in frontend_mods.items()
-            },
-            selected_frontend_mods=tuple(settings.frontend.mods),
             backend_agents_enabled=settings.backend_agents_enabled,
             frontend_mod_expansion=expand_frontend_mods(frontend_mods, settings.frontend.mods),
         )

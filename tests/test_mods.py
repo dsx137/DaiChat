@@ -12,6 +12,7 @@ from src.infrastructure.mods import (
     ProgressiveModPart,
     RawModPart,
     build_backend_catalog,
+    discover_frontend_mods,
 )
 
 
@@ -85,7 +86,7 @@ content:
 """,
                 encoding="utf-8",
             )
-            catalog = build_backend_catalog(directory, ["root.yaml"])
+            catalog = build_backend_catalog(directory, ["root.yaml"], {})
 
         self.assertEqual(catalog.read("root.yaml"), "Root: Root description\ndirect text\n- Child: Child description")
 
@@ -107,7 +108,7 @@ content:
 """,
                 encoding="utf-8",
             )
-            catalog = build_backend_catalog(directory, ["root.yaml"])
+            catalog = build_backend_catalog(directory, ["root.yaml"], {})
 
         self.assertEqual(catalog.read("root.yaml", path="child/0"), "nested text")
         self.assertEqual(catalog.read("root.yaml", path="0/0"), "nested text")
@@ -119,7 +120,7 @@ content:
                 "type: raw\ncontent: root text\n",
                 encoding="utf-8",
             )
-            catalog = build_backend_catalog(directory, ["raw.yaml"])
+            catalog = build_backend_catalog(directory, ["raw.yaml"], {})
 
         self.assertEqual(catalog.read("raw.yaml"), "root text")
         with self.assertRaisesRegex(ModAccessError, "resource is not selected"):
@@ -140,7 +141,63 @@ content:
             )
 
             with self.assertRaises(ValidationError):
-                build_backend_catalog(directory, ["invalid.yaml"])
+                build_backend_catalog(directory, ["invalid.yaml"], {})
+
+    def test_frontend_content_is_replaced_at_discovery_and_unknown_values_remain(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            (directory / "frontend.yaml").write_text(
+                "name: Frontend\ncontent: '{nickname} on {date} {unknown}'\n",
+                encoding="utf-8",
+            )
+
+            mods = discover_frontend_mods(
+                directory, {"nickname": "Tester", "date": "2026-08-25"}
+            )
+
+        self.assertEqual(mods["frontend.yaml"].content, "Tester on 2026-08-25 {unknown}")
+
+    def test_backend_raw_content_is_replaced_before_catalog_use(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            (directory / "raw.yaml").write_text(
+                "type: raw\ncontent: '{nickname} {unknown}'\n",
+                encoding="utf-8",
+            )
+            catalog = build_backend_catalog(
+                directory, ["raw.yaml"], {"nickname": "Tester"}
+            )
+
+        self.assertEqual(catalog.read("raw.yaml"), "Tester {unknown}")
+
+    def test_nested_progressive_content_is_replaced_recursively(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            (directory / "root.yaml").write_text(
+                """
+type: progressive
+name: Root
+desc: Root description
+content:
+  - type: progressive
+    name: Child
+    desc: Child description
+    content:
+      - type: raw
+        content: "{nickname} {date} {unknown}"
+""",
+                encoding="utf-8",
+            )
+            catalog = build_backend_catalog(
+                directory,
+                ["root.yaml"],
+                {"nickname": "Tester", "date": "2026-08-25"},
+            )
+
+        self.assertEqual(
+            catalog.read("root.yaml", path="child/0"),
+            "Tester 2026-08-25 {unknown}",
+        )
 
 
 if __name__ == "__main__":

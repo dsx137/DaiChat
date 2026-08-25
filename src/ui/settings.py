@@ -93,7 +93,7 @@ def settings_tabs(
     settings = session_settings(config, values)
     frontend_models = model_choices(config, settings.frontend.platform)
     backend_models = model_choices(config, settings.backend.platform)
-    frontend_mods = sorted(discover_frontend_mods(FRONTEND_MODS_PATH))
+    frontend_mods = sorted(discover_frontend_mods(FRONTEND_MODS_PATH, {}))
     backend_mods = _file_names(BACKEND_MODS_PATH)
     frontend_inputs = [
         TextInput(id="nickname", label="昵称", initial=settings.nickname),

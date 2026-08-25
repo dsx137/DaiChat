@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 import yaml
 
 
-_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+from src.core.text import replace_placeholder
 YamlValue: TypeAlias = (
     str | int | float | bool | None | list["YamlValue"] | dict[str, "YamlValue"]
 )
@@ -85,14 +84,9 @@ class BackendCatalog:
         return _render_part(target)
 
 
-def replace_placeholder(text: str, values: Mapping[str, str]) -> str:
-    return _PLACEHOLDER.sub(
-        lambda match: values.get(match.group(1), match.group(0)),
-        text,
-    )
-
-
-def discover_frontend_mods(directory: Path) -> dict[str, Mod]:
+def discover_frontend_mods(
+    directory: Path, values: Mapping[str, str]
+) -> dict[str, Mod]:
     mods: dict[str, Mod] = {}
     if not directory.exists():
         return mods
@@ -101,10 +95,14 @@ def discover_frontend_mods(directory: Path) -> dict[str, Mod]:
             continue
         raw = _load_file(path)
         if isinstance(raw, str):
-            mods[path.name] = Mod(path.name, raw)
+            mods[path.name] = Mod(path.name, replace_placeholder(raw, values))
         elif isinstance(raw, Mapping):
             name = str(raw.get("name", path.name))
-            mods[path.name] = Mod(name, _content(raw.get("content", "")), str(raw.get("desc", "")))
+            mods[path.name] = Mod(
+                name,
+                replace_placeholder(_content(raw.get("content", "")), values),
+                str(raw.get("desc", "")),
+            )
     return mods
 
 
@@ -113,7 +111,11 @@ def expand_frontend_mods(mods: Mapping[str, Mod], selected: tuple[str, ...] | li
     return f"mods:[{','.join(parts)}]" if parts else ""
 
 
-def build_backend_catalog(directory: Path, selected: tuple[str, ...] | list[str]) -> BackendCatalog:
+def build_backend_catalog(
+    directory: Path,
+    selected: tuple[str, ...] | list[str],
+    values: Mapping[str, str],
+) -> BackendCatalog:
     resources: dict[str, ModPart] = {}
     entries: list[BackendEntry] = []
     for identifier in selected:
@@ -121,7 +123,9 @@ def build_backend_catalog(directory: Path, selected: tuple[str, ...] | list[str]
         if not path.is_file():
             continue
         raw = _load_file(path)
-        resource = _MOD_PART_ADAPTER.validate_python(raw)
+        resource = _replace_mod_part(
+            _MOD_PART_ADAPTER.validate_python(raw), values
+        )
         resources[identifier] = resource
         match resource:
             case RawModPart():
@@ -131,6 +135,22 @@ def build_backend_catalog(directory: Path, selected: tuple[str, ...] | list[str]
             case unreachable:
                 raise AssertionError(f"Unknown mod part: {unreachable!r}")
     return BackendCatalog(tuple(entries), resources)
+
+
+def _replace_mod_part(part: ModPart, values: Mapping[str, str]) -> ModPart:
+    match part:
+        case RawModPart(content=content):
+            return part.model_copy(update={"content": replace_placeholder(content, values)})
+        case ProgressiveModPart(content=children):
+            return part.model_copy(
+                update={
+                    "content": tuple(
+                        _replace_mod_part(child, values) for child in children
+                    )
+                }
+            )
+        case unreachable:
+            raise AssertionError(f"Unknown mod part: {unreachable!r}")
 
 
 def _load_file(path: Path) -> YamlValue:

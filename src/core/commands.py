@@ -116,13 +116,9 @@ async def process_command(
                 verbose_enabled=enabled,
             )
         case ["/debug", "history"]:
-            history = "\n".join(
-                f"{message.role.value}: {message.content}"
-                for message in session.conversation.messages()
-            )
             return CommandResult(
                 message="History written to data/debug.log.",
-                debug_output=f"=== CURRENT HISTORY ===\n{history}\n=== END HISTORY ===",
+                debug_output=session.debug_history(),
             )
         case _:
             return CommandResult(message="Command not found.")

@@ -18,7 +18,7 @@ from src.core.turns import (
     TurnId,
     UserTurn,
 )
-from src.infrastructure.mods import replace_placeholder
+from src.core.text import replace_placeholder
 
 _HIDDEN: Final = re.compile(
     r'<template\s+id\s*=\s*"hiddenContent-[^"]*"[^>]*>[\s\S]*?(</template>|$)'
@@ -100,7 +100,9 @@ def assembler_state_input(conversation: Conversation) -> AssemblerStateInput:
     return AssemblerStateInput(deepcopy(conversation.state))
 
 
-def parse_preset(text: str, default_nickname: str) -> _ParsedPreset:
+def parse_preset(
+    text: str, default_nickname: str, *, strip_content: bool = True
+) -> _ParsedPreset:
     system = ""
     messages: list[Message] = []
     user_template = "{prompt}"
@@ -108,7 +110,9 @@ def parse_preset(text: str, default_nickname: str) -> _ParsedPreset:
     sections = list(_PRESET.finditer(text))
     for index, section in enumerate(sections):
         end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
-        content = strip_provider_content(text[section.end() : end].strip())
+        content = text[section.end() : end].strip()
+        if strip_content:
+            content = strip_provider_content(content)
         match section.group(2):
             case "system":
                 system = content
@@ -126,11 +130,7 @@ def parse_preset(text: str, default_nickname: str) -> _ParsedPreset:
 
 
 def project_prompt(input: ProjectionInput) -> PromptProjection:
-    date_str = input.timestamp.strftime("%Y-%m-%d %H:%M:%S")
-    temp_preset = parse_preset(input.preset, input.default_nickname)
-    mod_placeholders = {"date": date_str, "nickname": temp_preset.nickname}
-    expanded_mods = replace_placeholder(input.frontend_mod_expansion, mod_placeholders)
-    expanded_preset = input.preset.replace("{mod}", expanded_mods)
+    expanded_preset = input.preset.replace("{mod}", input.frontend_mod_expansion)
     preset = parse_preset(expanded_preset, input.default_nickname)
     system = preset.system
     if input.assembler_context.additions:

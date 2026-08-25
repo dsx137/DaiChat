@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from base64 import b64encode
 from copy import deepcopy
 from datetime import datetime
@@ -23,6 +22,7 @@ from pydantic_ai.messages import (
 
 from src.core.backend_context import BackendContext
 from src.core.agent_trace import format_agent_trace
+from src.core.context import parse_preset
 from src.core.messages import Attachment, Message, Role
 from src.core.turns import TurnId, UserTurn
 
@@ -76,34 +76,8 @@ def error_message(_error: BaseException) -> str:
     return "���Ժ����ԡ�"
 
 
-_PRESET = re.compile(r"(?m)(^|\n\n)(system|user|user_send|assistant|nickname)\s*:")
 INTERRUPTED = "\n****The conversation is interrupted by the user****"
 UNCONFIGURED_RUNTIME_ERROR = "��ǰƽ̨��δ���� API Key��"
-
-
-def _parse_preset(default_nickname: str, text: str) -> tuple[str, str, list[Message], str]:
-    nickname = default_nickname
-    system = ""
-    preset: list[Message] = []
-    user_send = "{prompt}"
-    sections = list(_PRESET.finditer(text))
-    for index, section in enumerate(sections):
-        end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
-        content = text[section.end() : end].strip()
-        match section.group(2):
-            case "system":
-                system = content
-            case "user":
-                preset.append(Message(Role.USER, content))
-            case "assistant":
-                preset.append(Message(Role.ASSISTANT, content))
-            case "user_send":
-                user_send = content
-            case "nickname":
-                nickname = content
-            case unreachable:
-                raise AssertionError(f"Unknown preset section: {unreachable}")
-    return nickname, system, preset, user_send
 
 
 class ChatSession:
@@ -136,11 +110,11 @@ class ChatSession:
 
 
     def load_preset(self, text: str) -> None:
-        nickname, system, preset, user_send = _parse_preset(self._default_nickname, text)
-        self.nickname = nickname
-        self.system = system
-        self.preset = preset
-        self.user_send = user_send
+        preset = parse_preset(text, self._default_nickname, strip_content=False)
+        self.nickname = preset.nickname
+        self.system = preset.system
+        self.preset = list(preset.messages)
+        self.user_send = preset.user_template
 
     def set_nickname(self, nickname: str) -> None:
         if nickname.strip():
@@ -179,8 +153,8 @@ class ChatSession:
         async with self._lifecycle_lock:
             if self._closed:
                 raise SessionClosedError("Chat session is closed")
-            nickname, system, preset_messages, user_send = _parse_preset(
-                self._default_nickname, preset
+            parsed_preset = parse_preset(
+                preset, self._default_nickname, strip_content=False
             )
             previous = self._runtime
             if previous is not None:
@@ -188,10 +162,10 @@ class ChatSession:
             self._runtime = runtime
             self._backend_context.reset()
             self.streaming = streaming
-            self.nickname = nickname
-            self.system = system
-            self.preset = preset_messages
-            self.user_send = user_send
+            self.nickname = parsed_preset.nickname
+            self.system = parsed_preset.system
+            self.preset = list(parsed_preset.messages)
+            self.user_send = parsed_preset.user_template
 
     async def clear_history(self) -> None:
         async with self._lifecycle_lock:
