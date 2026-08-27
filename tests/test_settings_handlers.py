@@ -31,18 +31,17 @@ class SettingsHandlerTests(unittest.TestCase):
             [
                 ("frontend", "前台配置"),
                 ("backend", "后台配置"),
-                ("backend_agents", "是否开启后台agent"),
                 ("platform", "平台管理"),
+                ("backend_agents", "其他配置"),
             ],
         )
         self.assertEqual(
             {widget.id for widget in tabs[0].inputs},
             {
-                "nickname",
-                "streaming",
                 "frontend_platform",
                 "frontend_model",
                 "frontend_thinking",
+                "frontend_streaming",
                 "frontend_preset",
                 "frontend_mods",
             },
@@ -53,12 +52,14 @@ class SettingsHandlerTests(unittest.TestCase):
                 "backend_platform",
                 "backend_model",
                 "backend_thinking",
+                "backend_streaming",
                 "backend_preset",
                 "backend_mods",
             },
         )
         self.assertEqual(
-            {widget.id for widget in tabs[2].inputs}, {"backend_agents_enabled"}
+            {widget.id for widget in tabs[3].inputs},
+            {"nickname", "backend_agents_enabled"},
         )
 
     def test_platform_tab_exposes_add_edit_and_delete_controls(self) -> None:
@@ -66,11 +67,11 @@ class SettingsHandlerTests(unittest.TestCase):
             platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
         )
 
-        add_tab = settings_tabs(config, {"admin_action": "add"})[3]
+        add_tab = settings_tabs(config, {"admin_action": "add"})[2]
         delete_tab = settings_tabs(
             config,
             {"admin_action": "delete", "admin_platform": "primary"},
-        )[3]
+        )[2]
 
         self.assertEqual(add_tab.id, "platform")
         self.assertTrue(

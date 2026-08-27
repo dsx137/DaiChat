@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from asyncio import current_task
 from base64 import b64encode
 from copy import deepcopy
 from datetime import datetime
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import anyio
 from pydantic_ai.messages import (
@@ -24,7 +25,10 @@ from src.core.backend_context import BackendContext
 from src.core.agent_trace import format_agent_trace
 from src.core.context import parse_preset
 from src.core.messages import Attachment, Message, Role
-from src.core.turns import TurnId, UserTurn
+from src.core.turns import ModReference, TurnId, UserTurn
+
+if TYPE_CHECKING:
+    from src.infrastructure.runtime import TurnRuntime
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,26 +76,25 @@ class SessionClosedError(ProviderError):
     pass
 
 
-def error_message(_error: BaseException) -> str:
-    return "���Ժ����ԡ�"
+class _CancellableTask(Protocol):
+    def cancel(self) -> bool: ...
+
+
+def error_message(error: BaseException) -> str:
+    return str(error).strip() or type(error).__name__
 
 
 INTERRUPTED = "\n****The conversation is interrupted by the user****"
-UNCONFIGURED_RUNTIME_ERROR = "��ǰƽ̨��δ���� API Key��"
+UNCONFIGURED_RUNTIME_ERROR = "当前平台尚未配置 API Key。"
 
 
 class ChatSession:
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name == "history":
-            raise AttributeError("ChatSession history is owned by Conversation")
-        super().__setattr__(name, value)
-
     def __init__(
         self,
         nickname: str,
         streaming: bool,
         *,
-        runtime: Any | None = None,
+        runtime: TurnRuntime | None = None,
     ) -> None:
         from src.core.turns import Conversation
 
@@ -102,6 +105,7 @@ class ChatSession:
         self.preset: list[Message] = []
         self.user_send = "{prompt}"
         self._scope: anyio.CancelScope | None = None
+        self._task: _CancellableTask | None = None
         self._lifecycle_lock = anyio.Lock()
         self.conversation = Conversation()
         self._backend_context = BackendContext()
@@ -120,10 +124,6 @@ class ChatSession:
         if nickname.strip():
             self.nickname = nickname.strip()
 
-    def change_nickname(self, nickname: str) -> str:
-        self.nickname = nickname
-        return self.nickname
-
     def disable_model_prefix(self) -> None:
         for message in self.preset:
             if message.role is Role.ASSISTANT:
@@ -140,14 +140,26 @@ class ChatSession:
     def cancel(self) -> None:
         if self._scope is not None:
             self._scope.cancel()
+        if self._task is not None:
+            self._task.cancel()
 
 
     @property
-    def runtime(self) -> Any | None:
+    def runtime(self) -> TurnRuntime | None:
         return self._runtime
 
+    def _restore_backend_mods(
+        self, references: tuple[ModReference, ...] | None
+    ) -> tuple[str, ...]:
+        runtime = self._runtime
+        catalog = runtime.backend_catalog if runtime is not None else None
+        if catalog is None:
+            return ()
+        catalog.restore(references)
+        return catalog.loaded_mods
+
     async def reconfigure(
-        self, runtime, streaming: bool, preset: str
+        self, runtime: TurnRuntime | None, streaming: bool, preset: str
     ) -> None:
         self.cancel()
         async with self._lifecycle_lock:
@@ -161,6 +173,7 @@ class ChatSession:
                 await previous.aclose()
             self._runtime = runtime
             self._backend_context.reset()
+            self._backend_context.set_mods(self._restore_backend_mods(None))
             self.streaming = streaming
             self.nickname = parsed_preset.nickname
             self.system = parsed_preset.system
@@ -171,6 +184,7 @@ class ChatSession:
         async with self._lifecycle_lock:
             self.conversation.clear()
             self._backend_context.reset()
+            self._backend_context.set_mods(self._restore_backend_mods(None))
 
     async def go_back(self) -> bool:
         async with self._lifecycle_lock:
@@ -202,7 +216,9 @@ class ChatSession:
         else:
             self.conversation.truncate_after(target)
         self._backend_context.reset()
-        self._backend_context.replace_facts(self.conversation.current_facts())
+        self._backend_context.set_mods(
+            self._restore_backend_mods(self.conversation.current_mods())
+        )
         return True
 
     async def replace_reply(self, content: str) -> MutationResult:
@@ -223,7 +239,9 @@ class ChatSession:
         if user_turn is None:
             return MutationResult(False)
         self._backend_context.reset()
-        self._backend_context.replace_facts(self.conversation.current_facts())
+        self._backend_context.set_mods(
+            self._restore_backend_mods(self.conversation.current_mods())
+        )
         self.conversation.replace_assistant(turn_id, content)
         warning, _ = await self._scribe_full_turn(turn_id, content)
         return MutationResult(True, warning)
@@ -273,7 +291,7 @@ class ChatSession:
             if snapshot.turn_id in retained_snapshot_ids
         ]
         boundary_state = deepcopy(boundary_snapshot.state)
-        boundary_facts = boundary_snapshot.facts
+        boundary_mods = boundary_snapshot.mods
         payload = json.dumps(
             {
                 "summary": prior_summary.content if prior_summary is not None else None,
@@ -317,12 +335,14 @@ class ChatSession:
             raise anyio.get_cancelled_exc_class()
         self.conversation.summary = Summary(summary)
         self.conversation.compacted_boundary_state = boundary_state
-        self.conversation.compacted_boundary_facts = boundary_facts
+        self.conversation.compacted_boundary_mods = boundary_mods
         self.conversation.replace_raw_history(retained_raw_history)
         self.conversation.snapshots = retained_snapshots
         self.conversation.state = deepcopy(boundary_state)
         self._backend_context.sync(self.conversation)
-        self._backend_context.replace_facts(self.conversation.current_facts())
+        self._backend_context.set_mods(
+            self._restore_backend_mods(self.conversation.current_mods())
+        )
         return MutationResult(True, compacted_turn_ids=compacted_turn_ids)
 
     def replacement_user_turn(self, turn_id: TurnId) -> UserTurn | None:
@@ -399,9 +419,10 @@ class ChatSession:
             raise ProviderError(UNCONFIGURED_RUNTIME_ERROR)
         stages = runtime.stage_agents
         catalog = runtime.backend_catalog
+        catalog_snapshot = catalog.loaded_references if catalog is not None else ()
 
         from src.core.context import (
-            AssemblerStateContext,
+            BackendProjectionContext,
             CurrentUserInput,
             ProjectionInput,
             project_prompt,
@@ -439,19 +460,17 @@ class ChatSession:
             projection_conversation = Conversation()
             restore_transaction(projection_conversation, snapshot)
             projection_conversation.truncate_after(continuation_turn_id)
-        if projection_conversation is not self.conversation:
-            backend_context.replace_facts(projection_conversation.current_facts())
+        backend_context.set_mods(
+            self._restore_backend_mods(projection_conversation.current_mods())
+        )
         reply = ""
         prose_committed = False
-        with anyio.CancelScope() as scope:
-            self._scope = scope
+        if task := current_task():
+            self._task = task
             try:
                 backend_context.sync(
                     projection_conversation,
                     current_user=Message(Role.USER, prompt) if not continuing else None,
-                )
-                assembler_context = AssemblerStateContext(
-                    backend_context.retrieved_facts
                 )
                 if (
                     runtime.backend_agents_enabled
@@ -460,9 +479,11 @@ class ChatSession:
                     and catalog.entries
                 ):
                     yield StreamEvent.step_start("Assembler")
-                    request_limit = getattr(stages.assembler_limits, "request_limit", None)
+                    request_limit = stages.assembler_limits.request_limit
                     assembler_rounds = request_limit if request_limit else 1
-                    for _ in range(assembler_rounds):
+                    for assembler_round, _ in enumerate(
+                        range(assembler_rounds), start=1
+                    ):
                         assembler_input = _assembler_input(backend_context)
                         assembled = await stages.assembler.run(
                             assembler_input,
@@ -470,18 +491,14 @@ class ChatSession:
                             usage_limits=stages.assembler_limits,
                         )
                         assembled_output = assembled.output
-                        if assembled_output.facts is not None:
-                            backend_context.replace_facts(assembled_output.facts)
-                        backend_context.apply_fact_changes(
-                            assembled_output.add,
-                            assembled_output.update,
-                            assembled_output.delete,
-                        )
-                        assembler_context = AssemblerStateContext(
-                            backend_context.retrieved_facts
-                        )
+                        backend_context.set_mods(catalog.loaded_mods)
                         yield StreamEvent.step_output(
-                            format_agent_trace("Assembler", assembler_input, assembled)
+                            format_agent_trace(
+                                "Assembler",
+                                assembler_input,
+                                assembled,
+                                round_number=assembler_round,
+                            )
                         )
                         if assembled_output.done:
                             break
@@ -492,7 +509,10 @@ class ChatSession:
                         default_nickname=self._default_nickname,
                         current_user=CurrentUserInput(prompt, tuple(attachments)),
                         frontend_mod_expansion=runtime.frontend_mod_expansion,
-                        assembler_context=assembler_context,
+                        backend_context=BackendProjectionContext(
+                            backend_context.mods,
+                            backend_context.state,
+                        ),
                         timestamp=datetime.now(),
                     )
                 )
@@ -524,7 +544,10 @@ class ChatSession:
                     current_reply=self.conversation.raw_history[-1].content,
                 )
                 prose_committed = True
-                self.conversation.record_snapshot(turn_id, self._backend_context.retrieved_facts)
+                self.conversation.record_snapshot(
+                    turn_id,
+                    catalog.loaded_references if catalog is not None else (),
+                )
                 if continuation_user is not None and runtime.backend_agents_enabled:
                     yield StreamEvent.step_start("Scriber")
                     assistant = self.conversation.raw_history[-1]
@@ -538,16 +561,12 @@ class ChatSession:
                     yield StreamEvent.step_output(trace or warning or "Scriber completed")
                     if warning is not None:
                         yield StreamEvent.warning(warning)
-                elif (
-                    runtime.backend_agents_enabled
-                    and catalog is not None
-                ):
+                elif runtime.backend_agents_enabled and stages.scriber is not None:
                     try:
                         yield StreamEvent.step_start("Scriber")
                         scriber_input = _scriber_input(self._backend_context)
                         scribed = await stages.scriber.run(
                             scriber_input,
-                            deps=catalog,
                             usage_limits=stages.scriber_limits,
                         )
                         self.conversation.apply_patch(scribed.output.operations)
@@ -557,7 +576,9 @@ class ChatSession:
                         )
                         self.conversation.record_snapshot(turn_id)
                         yield StreamEvent.step_output(
-                            format_agent_trace("Scriber", scriber_input, scribed)
+                            format_agent_trace(
+                                "Scriber", scriber_input, scribed, round_number=1
+                            )
                         )
                     except (GeneratorExit, anyio.get_cancelled_exc_class()):
                         raise
@@ -569,29 +590,40 @@ class ChatSession:
                 if replacement_turn_id is not None:
                     restore_transaction(self.conversation, snapshot)
                     self._backend_context = backend_context_snapshot
+                    if catalog is not None:
+                        catalog.restore(catalog_snapshot)
                 elif reply and not prose_committed and continuation_turn_id is None:
-                    self._commit_reply(
+                    turn_id = self._commit_reply(
                         prompt,
                         attachments,
                         reply + INTERRUPTED,
                         continuation_turn_id,
                     )
+                    self._backend_context = backend_context
                     self._backend_context.sync(
                         self.conversation,
                         current_reply=reply + INTERRUPTED,
                     )
+                    self.conversation.record_snapshot(
+                        turn_id,
+                        catalog.loaded_references if catalog is not None else (),
+                    )
                 elif not prose_committed:
                     restore_transaction(self.conversation, snapshot)
                     self._backend_context = backend_context_snapshot
+                    if catalog is not None:
+                        catalog.restore(catalog_snapshot)
                 raise
             except Exception as error:
                 if not prose_committed:
                     restore_transaction(self.conversation, snapshot)
                     self._backend_context = backend_context_snapshot
+                    if catalog is not None:
+                        catalog.restore(catalog_snapshot)
                 raise ProviderError(error_message(error)) from error
             finally:
-                if self._scope is scope:
-                    self._scope = None
+                if self._task is task:
+                    self._task = None
 
 
     def _commit_reply(
@@ -627,7 +659,7 @@ class ChatSession:
             return "State update failed; the reply was kept.", None
         stages = runtime.stage_agents
         catalog = runtime.backend_catalog
-        if not runtime.backend_agents_enabled or stages.scriber is None or catalog is None:
+        if not runtime.backend_agents_enabled or stages.scriber is None:
             self._backend_context.sync(self.conversation, current_reply=assistant_content)
             self.conversation.record_snapshot(turn_id)
             return None, None
@@ -641,7 +673,6 @@ class ChatSession:
         try:
             scribed = await stages.scriber.run(
                 scriber_input,
-                deps=catalog,
                 usage_limits=stages.scriber_limits,
             )
             updated_state = apply_patch(state_before_turn, scribed.output.operations)
@@ -681,7 +712,7 @@ def _assembler_input(context: BackendContext) -> str:
     return json.dumps(
         {
             "conversation_history": context.conversation_history,
-            "retrieved_facts": context.retrieved_facts,
+            "mods": context.mods,
             "state": context.state,
         },
         ensure_ascii=False,
@@ -695,7 +726,7 @@ def _scriber_input(context: BackendContext) -> str:
         {
             "conversation_history": context.conversation_history,
             "current_reply": context.current_reply,
-            "retrieved_facts": context.retrieved_facts,
+            "mods": context.mods,
             "state": context.state,
         },
         ensure_ascii=False,

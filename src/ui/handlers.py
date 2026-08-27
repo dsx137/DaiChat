@@ -6,6 +6,7 @@ from chainlit.context import context
 
 from src.core.chat import ChatSession
 from src.core.commands import CONTINUE_PROMPT, GenerationIntent, process_command
+from src.core.turns import JsonObject
 from src.infrastructure import http_debug
 from src.infrastructure.config import (
     AppConfig,
@@ -47,7 +48,7 @@ async def start_chat() -> None:
 
 
 @cl.on_settings_edit
-async def edit_settings(values: dict[str, object]) -> None:
+async def edit_settings(values: JsonObject) -> None:
     config = cl.user_session.get("config")
     if not isinstance(config, AppConfig):
         config = load_config()
@@ -69,7 +70,7 @@ async def edit_settings(values: dict[str, object]) -> None:
 
 
 @cl.on_settings_update
-async def update_settings(values: dict[str, object]) -> None:
+async def update_settings(values: JsonObject) -> None:
     config = cl.user_session.get("config")
     if not isinstance(config, AppConfig):
         config = load_config()
@@ -80,7 +81,7 @@ async def update_settings(values: dict[str, object]) -> None:
     if isinstance(current_session, ChatSession):
         await current_session.reconfigure(
             build_runtime(config, settings),
-            settings.streaming,
+            settings.frontend.streaming,
             settings.frontend.preset,
         )
         current_session.set_nickname(settings.nickname)
@@ -185,7 +186,7 @@ async def end_chat() -> None:
 def _session_for(config: AppConfig, settings: SessionSettings) -> ChatSession:
     return ChatSession(
         settings.nickname or DEFAULT_NICKNAME,
-        settings.streaming,
+        settings.frontend.streaming,
         runtime=build_runtime(config, settings),
     )
 

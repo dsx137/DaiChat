@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import TypeAlias
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -23,17 +24,18 @@ class FakeMessage:
 
 
 class FakeUserSession:
-    def __init__(self, values: dict[str, object]) -> None:
+    def __init__(self, values: dict[str, SessionValue]) -> None:
         self.values = values
 
-    def get(self, key: str, default: object = None) -> object:
+    def get(self, key: str, default: SessionValue = None) -> SessionValue:
         return self.values.get(key, default)
 
-    def set(self, key: str, value: object) -> None:
+    def set(self, key: str, value: SessionValue) -> None:
         self.values[key] = value
 
 
 sent_messages: list[FakeMessage] = []
+SessionValue: TypeAlias = ChatSession | list[ui.MessageBlock] | bool | None
 
 
 class GenerationContractTests(unittest.TestCase):
@@ -74,7 +76,7 @@ class GenerationContractTests(unittest.TestCase):
         reply_message.remove.assert_awaited_once()
         self.assertEqual(len(sent_messages), 1)
         self.assertEqual(sent_messages[0].type, "system_message")
-        self.assertIn("前端平台、模型和 API Key", sent_messages[0].content)
+        self.assertEqual(sent_messages[0].content, "模型请求失败：provider unavailable")
         sent_messages.clear()
 
     def test_empty_generation_keeps_user_block_and_shows_warning(self) -> None:

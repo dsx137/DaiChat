@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from copy import deepcopy
@@ -12,6 +13,7 @@ from src.core.turns import (
     AssistantTurn,
     Conversation,
     JsonObject,
+    ModReference,
     PostTurnSnapshot,
     RawTurn,
     Summary,
@@ -42,17 +44,13 @@ class CurrentUserInput:
 
 
 @dataclass(frozen=True, slots=True)
-class AssemblerStateInput:
+class BackendProjectionContext:
+    mods: tuple[str, ...]
     state: JsonObject
 
-
-@dataclass(frozen=True, slots=True)
-class AssemblerStateContext:
-    additions: tuple[str, ...] = ()
-
     def __post_init__(self) -> None:
-        if any(not addition.strip() for addition in self.additions):
-            raise ContextContractError("assembler context additions must be non-empty")
+        if any(not mod.strip() for mod in self.mods):
+            raise ContextContractError("backend context mods must be non-empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +60,7 @@ class ProjectionInput:
     default_nickname: str
     current_user: CurrentUserInput
     frontend_mod_expansion: str
-    assembler_context: AssemblerStateContext
+    backend_context: BackendProjectionContext
     timestamp: datetime
 
 
@@ -83,7 +81,7 @@ class TransactionSnapshot:
     raw_history: tuple[RawTurn, ...]
     summary: Summary | None
     compacted_boundary_state: JsonObject | None
-    compacted_boundary_facts: tuple[str, ...]
+    compacted_boundary_mods: tuple[ModReference, ...] | None
     state: JsonObject
     snapshots: tuple[PostTurnSnapshot, ...]
 
@@ -94,10 +92,6 @@ class _ParsedPreset:
     messages: tuple[Message, ...]
     user_template: str
     nickname: str
-
-
-def assembler_state_input(conversation: Conversation) -> AssemblerStateInput:
-    return AssemblerStateInput(deepcopy(conversation.state))
 
 
 def parse_preset(
@@ -133,8 +127,16 @@ def project_prompt(input: ProjectionInput) -> PromptProjection:
     expanded_preset = input.preset.replace("{mod}", input.frontend_mod_expansion)
     preset = parse_preset(expanded_preset, input.default_nickname)
     system = preset.system
-    if input.assembler_context.additions:
-        system = "\n\n".join((system, "\n".join(input.assembler_context.additions))).strip()
+    backend_context = json.dumps(
+        {
+            "mods": input.backend_context.mods,
+            "state": input.backend_context.state,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    system = "\n\n".join((system, backend_context)).strip()
     history = list(preset.messages)
     if input.conversation.summary is not None:
         history.append(
@@ -161,7 +163,7 @@ def snapshot_transaction(
         raw_history=_copy_raw_history(conversation.raw_history),
         summary=deepcopy(conversation.summary),
         compacted_boundary_state=deepcopy(conversation.compacted_boundary_state),
-        compacted_boundary_facts=conversation.compacted_boundary_facts,
+        compacted_boundary_mods=conversation.compacted_boundary_mods,
         state=deepcopy(conversation.state),
         snapshots=deepcopy(tuple(conversation.snapshots)),
     )
@@ -171,7 +173,7 @@ def restore_transaction(conversation: Conversation, snapshot: TransactionSnapsho
     conversation.replace_raw_history(_copy_raw_history(snapshot.raw_history))
     conversation.summary = deepcopy(snapshot.summary)
     conversation.compacted_boundary_state = deepcopy(snapshot.compacted_boundary_state)
-    conversation.compacted_boundary_facts = snapshot.compacted_boundary_facts
+    conversation.compacted_boundary_mods = snapshot.compacted_boundary_mods
     conversation.state = deepcopy(snapshot.state)
     conversation.snapshots = list(deepcopy(snapshot.snapshots))
 

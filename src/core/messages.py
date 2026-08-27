@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TypedDict
 
 
 class Role(StrEnum):
@@ -21,9 +22,13 @@ class Attachment:
         return self.mime_type.startswith("image/")
 
 
+class MessageMetadata(TypedDict, total=False):
+    turn_id: str
+
+
 @dataclass(slots=True)
 class Message:
     role: Role
     content: str
     attachments: list[Attachment] = field(default_factory=list)
-    metadata: dict[str, str] = field(default_factory=dict)
+    metadata: MessageMetadata = field(default_factory=MessageMetadata)

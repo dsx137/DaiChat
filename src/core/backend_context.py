@@ -3,31 +3,31 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from src.core.messages import Message, Role
-from src.core.turns import Conversation
+from src.core.turns import Conversation, JsonObject
 
 _MAX_HISTORY_MESSAGES = 32
 _MAX_MESSAGE_CHARS = 4_000
 
 
-@dataclass(frozen=True, slots=True)
-class FactUpdate:
-    old: str
-    new: str
+class BackendHistoryEntry(TypedDict):
+    role: str
+    content: str
 
 
 @dataclass(slots=True)
 class BackendContext:
-    conversation_history: tuple[dict[str, str], ...] = ()
-    state: dict[str, object] = field(default_factory=dict)
-    retrieved_facts: tuple[str, ...] = ()
+    conversation_history: tuple[BackendHistoryEntry, ...] = ()
+    state: JsonObject = field(default_factory=dict)
+    mods: tuple[str, ...] = ()
     current_reply: str = ""
 
     def update(
         self,
         messages: Sequence[Message],
-        state: dict[str, object],
+        state: JsonObject,
         current_reply: str = "",
     ) -> None:
         self.conversation_history = tuple(
@@ -46,7 +46,7 @@ class BackendContext:
         *,
         current_reply: str = "",
         current_user: Message | None = None,
-        state: dict[str, object] | None = None,
+        state: JsonObject | None = None,
     ) -> None:
         messages = list(conversation.messages())
         if current_user is not None:
@@ -62,43 +62,11 @@ class BackendContext:
             current_reply,
         )
 
-    def merge_facts(self, facts: Sequence[str]) -> None:
-        self.replace_facts((*self.retrieved_facts, *facts))
-
-    def replace_facts(self, facts: Sequence[str]) -> None:
-        self.retrieved_facts = tuple(
-            dict.fromkeys(fact.strip() for fact in facts if fact.strip())
-        )
-
-    def apply_fact_changes(
-        self,
-        additions: Sequence[str] = (),
-        updates: Sequence[FactUpdate] = (),
-        deletions: Sequence[str] = (),
-    ) -> None:
-        facts = list(self.retrieved_facts)
-        for update in updates:
-            old = update.old.strip()
-            new = update.new.strip()
-            if not old or not new:
-                continue
-            try:
-                index = facts.index(old)
-            except ValueError:
-                continue
-            if new in facts and facts.index(new) != index:
-                facts.pop(index)
-            else:
-                facts[index] = new
-        for deletion in deletions:
-            fact = deletion.strip()
-            if fact:
-                facts = [current for current in facts if current != fact]
-        facts.extend(addition.strip() for addition in additions if addition.strip())
-        self.replace_facts(facts)
+    def set_mods(self, mods: Sequence[str]) -> None:
+        self.mods = tuple(mod.strip() for mod in mods if mod.strip())
 
     def reset(self) -> None:
         self.conversation_history = ()
         self.state = {}
-        self.retrieved_facts = ()
+        self.mods = ()
         self.current_reply = ""

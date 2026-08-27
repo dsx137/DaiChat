@@ -2,44 +2,18 @@ from __future__ import annotations
 
 import unittest
 
-from src.core.backend_context import BackendContext, FactUpdate
+from src.core.backend_context import BackendContext
 from src.core.messages import Message, Role
 from src.core.turns import Conversation, Summary
 
 
 class BackendContextTests(unittest.TestCase):
-    def test_merge_facts_deduplicates_and_bounds_history(self) -> None:
+    def test_set_mods_keeps_nonblank_loaded_parts(self) -> None:
         context = BackendContext()
-        context.merge_facts(("first", "first", " second "))
 
-        self.assertEqual(context.retrieved_facts, ("first", "second"))
+        context.set_mods((" Root info ", "", "Child info"))
 
-    def test_merge_facts_preserves_long_distinct_facts(self) -> None:
-        context = BackendContext()
-        first = "x" * 1_000 + "first"
-        second = "x" * 1_000 + "second"
-
-        context.merge_facts((first, second))
-
-        self.assertEqual(context.retrieved_facts, (first, second))
-
-    def test_apply_fact_changes_preserves_omitted_facts_and_applies_crud(self) -> None:
-        context = BackendContext(retrieved_facts=("keep", "rename", "remove"))
-
-        context.apply_fact_changes(
-            ("added",),
-            (FactUpdate("rename", "renamed"),),
-            ("remove",),
-        )
-
-        self.assertEqual(context.retrieved_facts, ("keep", "renamed", "added"))
-
-    def test_apply_fact_changes_updates_deterministically_when_target_collides(self) -> None:
-        context = BackendContext(retrieved_facts=("first", "second", "third"))
-
-        context.apply_fact_changes((), (FactUpdate("first", "third"),), ())
-
-        self.assertEqual(context.retrieved_facts, ("second", "third"))
+        self.assertEqual(context.mods, ("Root info", "Child info"))
 
     def test_update_keeps_recent_bounded_conversation_and_reply(self) -> None:
         context = BackendContext()
@@ -77,7 +51,7 @@ class BackendContextTests(unittest.TestCase):
         context = BackendContext(
             conversation_history=({"role": "user", "content": "hello"},),
             state={"chapter": 1},
-            retrieved_facts=("fact",),
+            mods=("Root info",),
             current_reply="reply",
         )
 
@@ -85,5 +59,5 @@ class BackendContextTests(unittest.TestCase):
 
         self.assertEqual(context.conversation_history, ())
         self.assertEqual(context.state, {})
-        self.assertEqual(context.retrieved_facts, ())
+        self.assertEqual(context.mods, ())
         self.assertEqual(context.current_reply, "")

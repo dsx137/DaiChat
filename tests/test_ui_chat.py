@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import unittest
+from types import TracebackType
+from typing import TypeAlias
 from unittest.mock import patch
 
 import anyio
 
 from src.core.chat import StreamEvent
 from src.ui.chat import MessageBlock, render_events
+
+StepValue: TypeAlias = str | bool
 
 
 class _FakeMessage:
@@ -27,7 +31,7 @@ class _FakeMessage:
 class _FakeStep:
     created: list[_FakeStep] = []
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, **kwargs: StepValue) -> None:
         self.kwargs = kwargs
         self.tokens: list[str] = []
         self.closed = False
@@ -36,7 +40,13 @@ class _FakeStep:
     async def __aenter__(self) -> _FakeStep:
         return self
 
-    async def __aexit__(self, *args: object) -> None:
+    async def __aexit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exception_type, exception, traceback
         self.closed = True
 
     async def stream_token(self, content: str) -> None:
@@ -67,8 +77,18 @@ class ChainlitTraceTests(unittest.TestCase):
                 await render_events(events(), block)
 
             self.assertEqual([step.kwargs for step in _FakeStep.created], [
-                {"name": "Assembler", "type": "tool", "show_input": False},
-                {"name": "Scriber", "type": "tool", "show_input": False},
+                {
+                    "name": "Assembler",
+                    "type": "tool",
+                    "show_input": False,
+                    "default_open": True,
+                },
+                {
+                    "name": "Scriber",
+                    "type": "tool",
+                    "show_input": False,
+                    "default_open": True,
+                },
             ])
             self.assertEqual(
                 [step.tokens for step in _FakeStep.created],

@@ -60,10 +60,7 @@ async def run(
     except ProviderError as error:
         provider_error = error
         await cl.Message(
-            content=(
-                f"模型请求失败：{error}\n"
-                "请在运行配置中设置前端平台、模型和 API Key，然后重试。"
-            ),
+            content=f"模型请求失败：{error}",
             type="system_message",
         ).send()
         await ui.toast(f"模型请求失败：{error}", "error")

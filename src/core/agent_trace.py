@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from html import escape
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -32,28 +33,52 @@ def format_agent_trace(
     agent_name: str,
     agent_input: str,
     result: AgentResultLike[OutputT],
+    *,
+    round_number: int = 1,
 ) -> str:
     """Format one backend agent run without changing its message history."""
-    lines = [f"Agent: {agent_name}", "Input:", agent_input]
-    round_number = 0
+    lines = [
+        f"## Round {round_number}",
+        f"**Agent:** {escape(agent_name)}",
+        _details("Input", agent_input),
+    ]
+    exchange_number = 0
     for message in result.new_messages():
         match message:  # noqa: MATCH_OK - preserve unsupported future message types
             case ModelRequest():
-                round_number += 1
+                exchange_number += 1
                 lines.extend(
-                    (f"Round {round_number} request:", _format_model_request(message))
+                    (
+                        f"### Exchange {exchange_number}",
+                        _details(
+                            f"Request (Round {exchange_number} request:)",
+                            _format_model_request(message),
+                        ),
+                    )
                 )
             case ModelResponse():
                 lines.extend(
                     (
-                        f"Round {max(round_number, 1)} response:",
-                        _format_model_response(message),
+                        _details(
+                            f"Response (Round {max(exchange_number, 1)} response:)",
+                            _format_model_response(message),
+                        ),
                     )
                 )
             case unknown:
-                lines.extend(("Message:", str(unknown)))
-    lines.extend(("Final output:", _format_agent_output(result.output)))
-    return "\n".join(lines)
+                lines.append(_details("Message", str(unknown)))
+    lines.append(_details("Round result", _format_agent_output(result.output)))
+    prefix = "" if round_number == 1 else "\n\n---\n\n"
+    return prefix + "\n\n".join(lines)
+
+
+def _details(summary: str, content: str) -> str:
+    return (
+        "<details>\n"
+        f"<summary>{escape(summary)}</summary>\n\n"
+        f"<pre><code>{escape(content)}</code></pre>\n"
+        "</details>"
+    )
 
 
 def _format_model_request(message: ModelRequest) -> str:

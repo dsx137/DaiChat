@@ -6,18 +6,25 @@ from datetime import datetime
 
 from src.core.chat import ChatSession
 from src.core.context import (
-    AssemblerStateContext,
+    BackendProjectionContext,
     ContextContractError,
     CurrentUserInput,
     ProjectionInput,
-    assembler_state_input,
     project_prompt,
     restore_transaction,
     snapshot_transaction,
     strip_provider_content,
 )
 from src.core.messages import Attachment, Message, Role
-from src.core.turns import AssistantTurn, Conversation, SetOperation, Summary, TurnId, UserTurn
+from src.core.turns import (
+    AssistantTurn,
+    Conversation,
+    ModReference,
+    SetOperation,
+    Summary,
+    TurnId,
+    UserTurn,
+)
 
 
 def make_session() -> ChatSession:
@@ -52,23 +59,9 @@ class FakePydanticToolMessage:
 
 
 class DeterministicProjectionTests(unittest.TestCase):
-    def test_assembler_state_input_copies_current_json_state(self) -> None:
-        conversation = Conversation()
-        conversation.apply_patch((SetOperation("/story", {"chapter": 1}),))
-
-        state_input = assembler_state_input(conversation)
-        conversation.state["story"]["chapter"] = 2
-
-        self.assertEqual(state_input.state, {"story": {"chapter": 1}})
-
-    def test_assembler_context_accepts_recovered_fact_count(self) -> None:
-        context = AssemblerStateContext(tuple(f"context-{index}" for index in range(9)))
-
-        self.assertEqual(len(context.additions), 9)
-
-    def test_assembler_context_rejects_blank_additions(self) -> None:
+    def test_backend_projection_context_rejects_blank_mods(self) -> None:
         with self.assertRaises(ContextContractError):
-            AssemblerStateContext(("   ",))
+            BackendProjectionContext(("   ",), {})
 
     def test_project_prompt_strips_hidden_and_thinking_preset_sections(self) -> None:
         conversation = Conversation()
@@ -82,13 +75,13 @@ class DeterministicProjectionTests(unittest.TestCase):
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
             frontend_mod_expansion="",
-            assembler_context=AssemblerStateContext(),
+            backend_context=BackendProjectionContext((), {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
         projection = project_prompt(input)
 
-        self.assertEqual(projection.system, "SYSTEM")
+        self.assertEqual(projection.system, 'SYSTEM\n\n{"mods":[],"state":{}}')
         self.assertEqual(
             [(message.role, message.content) for message in projection.history],
             [(Role.USER, "PRESET USER"), (Role.ASSISTANT, "PRESET ASSISTANT")],
@@ -104,7 +97,7 @@ class DeterministicProjectionTests(unittest.TestCase):
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
             frontend_mod_expansion="",
-            assembler_context=AssemblerStateContext(),
+            backend_context=BackendProjectionContext((), {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
@@ -129,28 +122,49 @@ class DeterministicProjectionTests(unittest.TestCase):
         self.assertEqual(transaction.raw_history[0].attachments, (attachment,))
         self.assertIs(transaction.raw_history[0].attachments[0], attachment)
 
-    def test_transaction_snapshot_restores_facts(self) -> None:
+    def test_project_prompt_exposes_loaded_mods_and_state(self) -> None:
+        projection = project_prompt(
+            ProjectionInput(
+                conversation=Conversation(),
+                preset="system:\nBASE",
+                default_nickname="Default",
+                current_user=CurrentUserInput("CURRENT"),
+                frontend_mod_expansion="",
+                backend_context=BackendProjectionContext(
+                    ("Root: description\nroot info",),
+                    {"scene": {"location": "dock"}},
+                ),
+                timestamp=datetime(2026, 8, 21, 12, 34, 56),
+            )
+        )
+
+        self.assertIn('"mods":["Root: description\\nroot info"]', projection.system)
+        self.assertIn('"state":{"scene":{"location":"dock"}}', projection.system)
+
+    def test_transaction_snapshot_restores_loaded_mods(self) -> None:
         conversation = Conversation(lambda: TurnId("turn-1"))
         turn_id = conversation.append_user("USER")
         conversation.append_assistant(turn_id, "ASSISTANT")
-        conversation.record_snapshot(turn_id, ("before",))
+        before = (ModReference("Root", ("Child",)),)
+        conversation.record_snapshot(turn_id, before)
         transaction = snapshot_transaction(conversation)
 
-        conversation.record_snapshot(turn_id, ("after",))
+        conversation.record_snapshot(turn_id, (ModReference("Other"),))
         restore_transaction(conversation, transaction)
 
-        self.assertEqual(conversation.current_facts(), ("before",))
+        self.assertEqual(conversation.current_mods(), before)
 
-    def test_new_snapshot_without_facts_retains_previous_facts(self) -> None:
+    def test_new_snapshot_without_mods_retains_previous_loaded_paths(self) -> None:
         turn_ids = iter((TurnId("turn-1"), TurnId("turn-2")))
         conversation = Conversation(turn_ids.__next__)
         first = conversation.append_user("FIRST")
         conversation.append_assistant(first, "REPLY")
-        conversation.record_snapshot(first, ("persist",))
+        loaded = (ModReference("Root"),)
+        conversation.record_snapshot(first, loaded)
         second = conversation.append_user("SECOND")
         conversation.append_assistant(second, "REPLY")
 
-        self.assertEqual(conversation.current_facts(), ("persist",))
+        self.assertEqual(conversation.current_mods(), loaded)
 
     def test_strip_provider_content_removes_closed_and_open_hidden_templates(self) -> None:
         closed = 'keep<template id="hiddenContent-closed">secret</template>after'

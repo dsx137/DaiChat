@@ -8,6 +8,7 @@ from typing import assert_never
 
 import chainlit as cl
 from chainlit.context import context
+from chainlit.element import Element
 
 from src.core.chat import Attachment, StreamEvent
 
@@ -52,11 +53,11 @@ async def toast(message: str, type: str = "info") -> None:
     await context.emitter.send_toast(message, type)
 
 
-def image_attachments(elements: list | None) -> list[Attachment]:
+def image_attachments(elements: list[Element] | None) -> list[Attachment]:
     attachments: list[Attachment] = []
     for element in elements or []:
-        path = getattr(element, "path", None)
-        mime_type = getattr(element, "mime", "") or ""
+        path = element.path
+        mime_type = element.mime or ""
         if not path or not mime_type.startswith("image/"):
             continue
         try:
@@ -64,7 +65,7 @@ def image_attachments(elements: list | None) -> list[Attachment]:
         except OSError:
             continue
         attachments.append(
-            Attachment(getattr(element, "name", None) or "image", mime_type, data)
+            Attachment(element.name or "image", mime_type, data)
         )
     return attachments
 
@@ -110,7 +111,12 @@ async def render_events(
                         await stack.aclose()
                         stack = AsyncExitStack()
                     step = await stack.enter_async_context(
-                        cl.Step(name=event.content, type="tool", show_input=False)
+                        cl.Step(
+                            name=event.content,
+                            type="tool",
+                            show_input=False,
+                            default_open=True,
+                        )
                     )
                     block.steps.append(step)
                     step_kind = "stage"

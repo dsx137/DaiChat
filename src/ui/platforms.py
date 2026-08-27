@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from chainlit.input_widget import Checkbox, Select, Tab, Tags, TextInput
+from chainlit.input_widget import Checkbox, InputWidget, Select, Tab, Tags, TextInput
 
+from src.core.turns import JsonObject, JsonValue
 from src.infrastructure.config import AppConfig, PlatformSettings
 
 
 def platform_tab(
     config: AppConfig,
-    values: Mapping[str, object] | None = None,
+    values: Mapping[str, JsonValue] | None = None,
     *,
     reset: bool = False,
 ) -> Tab:
@@ -22,7 +23,7 @@ def platform_tab(
 
 def platform_settings(
     config: AppConfig,
-    values: Mapping[str, object] | None = None,
+    values: Mapping[str, JsonValue] | None = None,
     *,
     reset: bool = False,
 ) -> PlatformSettings:
@@ -37,8 +38,8 @@ def platform_settings(
     return settings
 
 
-def _platform_inputs(config: AppConfig, settings: PlatformSettings) -> list:
-    inputs: list = [
+def _platform_inputs(config: AppConfig, settings: PlatformSettings) -> list[InputWidget]:
+    inputs: list[InputWidget] = [
         Select(
             id="admin_action",
             label="操作",
@@ -105,7 +106,7 @@ def _platform_inputs(config: AppConfig, settings: PlatformSettings) -> list:
 
 def _platform_defaults(
     config: AppConfig, action: str = "edit", name: str | None = None
-) -> dict[str, object]:
+) -> JsonObject:
     if action == "add":
         return {
             "admin_action": "add",

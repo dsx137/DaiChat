@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from threading import Thread
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -22,7 +22,6 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
-from src.core.backend_context import FactUpdate
 from src.core.turns import PatchOperation
 from src.infrastructure.config import (
     BACKEND_MODS_PATH,
@@ -39,21 +38,30 @@ from src.infrastructure.mods import (
     expand_frontend_mods,
 )
 
-ContextFact = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+CleanupArgument = TypeVar("CleanupArgument")
 _ASSEMBLER_INSTRUCTIONS = (
-    "Maintain the relevant facts with add, update, and delete operations. "
-    "Facts not named by a delete or update remain unchanged. "
-    "Set done=true when there is nothing more to operate."
+    "Act as the information loader for the current turn. "
+    "The mods field contains the backend Mod parts currently exposed to every agent. "
+    "Use load_backend_mod to load paths containing concrete, context-relevant settings for people, "
+    "locations, organizations, items, abilities, relationships, properties, constraints, conditions, "
+    "changes, exact names, values, rules, and distinctions. "
+    "Use drop_backend_mod to unload parts that are no longer relevant. "
+    "Do not invent information and do not load unrelated material. "
+    "Set done=true when the loaded set best represents the information needed for the current turn."
+)
+_SCRIBER_INSTRUCTIONS = (
+    "Record the plot state comprehensively with precise, granular JSON Patch operations. "
+    "Capture supported details about characters and other entities, relationships, locations, "
+    "inventory and resources, physical and emotional conditions, goals, knowledge, secrets, "
+    "time, scenes, event progression, and numeric values. "
+    "Preserve existing state unless the conversation changes it, delete only explicitly invalidated data, "
+    "and never invent unsupported information."
 )
 
 
 class AssemblerContext(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
-    facts: tuple[ContextFact, ...] | None = None
-    add: tuple[ContextFact, ...] = ()
-    update: tuple[FactUpdate, ...] = ()
-    delete: tuple[ContextFact, ...] = ()
     done: bool = False
 
 
@@ -67,7 +75,7 @@ class ScriberPatchList(BaseModel):
 class StageAgents:
     assembler: Agent[BackendCatalog, AssemblerContext] | None
     chatter: Agent[None, str]
-    scriber: Agent[BackendCatalog, ScriberPatchList] | None
+    scriber: Agent[None, ScriberPatchList] | None
     compactor: Agent[None, str] | None
     assembler_limits: UsageLimits
     chatter_limits: UsageLimits
@@ -131,27 +139,33 @@ def model_for(platform: PlatformConfig, model_name: str) -> Model:
 
 
 def _catalog_instructions(context: RunContext[BackendCatalog]) -> str:
-    entries = "\n".join(
-        f"- {entry.id}: {entry.name}" + (f" ({entry.description})" if entry.description else "")
-        for entry in context.deps.entries
-    )
+    entries = context.deps.catalog_index()
+    loaded = "\n\n".join(context.deps.loaded_mods) or "(none)"
     return (
-        f"Selected backend resources:\n{entries}\n\n"
-        "Use the current conversation state and context to identify relevant resources. "
-        "Search the selected resources with read_backend_mod when they may add useful context; "
-        "for progressive resources, start with path='' and drill down with "
-        "path='SubSectionName' or path='Parent/Child' when needed. "
-        "Gather as much context-relevant information as possible within the request limits, "
-        "then return concise facts for the chatter agent to use."
+        f"Available backend Mod roots:\n{entries}\n\n"
+        f"Currently loaded Mod parts:\n{loaded}\n\n"
+        "A loaded part includes its own info and summaries of its immediate children. "
+        "Load a child by root name and path, for example path='Child' or path='Parent/Child'. "
+        "Numeric child indexes are also accepted. Only loaded parts are exposed to the agents."
     )
 
 
-def read_backend_mod(
+def load_backend_mod(
     context: RunContext[BackendCatalog], backend_id: str, path: str = ""
 ) -> str:
-    """Read one selected backend resource by its stable catalog ID, optionally specifying a sub-section path."""
+    """Load one backend Mod part so it is exposed to all agents."""
     try:
-        return context.deps.read(backend_id, path=path)
+        return context.deps.load(backend_id, path=path)
+    except ModAccessError as error:
+        raise ModelRetry(str(error)) from None
+
+
+def drop_backend_mod(
+    context: RunContext[BackendCatalog], backend_id: str, path: str = ""
+) -> str:
+    """Drop one loaded backend Mod part so it is no longer exposed to agents."""
+    try:
+        return context.deps.drop(backend_id, path=path)
     except ModAccessError as error:
         raise ModelRetry(str(error)) from None
 
@@ -193,7 +207,7 @@ def build_stage_agents(
                     output_type=AssemblerContext,
                     instructions=(backend_preset, _ASSEMBLER_INSTRUCTIONS, _catalog_instructions),
                     model_settings=compactor_settings,
-                    tools=(read_backend_mod,),
+                    tools=(load_backend_mod, drop_backend_mod),
                     toolsets=(),
                 )
                 if backend_agents_enabled
@@ -211,11 +225,11 @@ def build_stage_agents(
             scriber=(
                 Agent(
                     backend_model,
-                    deps_type=BackendCatalog,
+                    deps_type=type(None),
                     output_type=ScriberPatchList,
-                    instructions=(backend_preset, _catalog_instructions),
+                    instructions=(backend_preset, _SCRIBER_INSTRUCTIONS),
                     model_settings=compactor_settings,
-                    tools=(read_backend_mod,),
+                    tools=(),
                     toolsets=(),
                 )
                 if backend_agents_enabled
@@ -315,17 +329,20 @@ def _close_stage_agents_sync(stages: StageAgents) -> None:
     _run_cleanup(_close_stage_agents, stages)
 
 
-def _close_models_sync(models: Iterable[object]) -> None:
+def _close_models_sync(models: Iterable[Model]) -> None:
     _run_cleanup(_close_models, tuple(models))
 
 
-def _run_cleanup(cleanup: Callable[..., Awaitable[None]], *args: object) -> None:
+def _run_cleanup(
+    cleanup: Callable[[CleanupArgument], Awaitable[None]],
+    argument: CleanupArgument,
+) -> None:
     if _async_loop_running():
         errors: list[BaseException] = []
 
         def run() -> None:
             try:
-                anyio.run(cleanup, *args)
+                anyio.run(cleanup, argument)
             except BaseException as error:
                 errors.append(error)
 
@@ -335,7 +352,7 @@ def _run_cleanup(cleanup: Callable[..., Awaitable[None]], *args: object) -> None
         if errors:
             raise errors[0]
         return
-    anyio.run(cleanup, *args)
+    anyio.run(cleanup, argument)
 
 
 def _async_loop_running() -> bool:
@@ -349,13 +366,13 @@ def _async_loop_running() -> bool:
 
 
 async def _close_models(
-    models: Iterable[object], closed_operations: set[tuple[int, str]] | None = None
+    models: Iterable[Model], closed_operations: set[tuple[int, str]] | None = None
 ) -> None:
     closed_models: set[int] = set()
     closed_operations = closed_operations if closed_operations is not None else set()
     close_error: BaseException | None = None
     for model in models:
-        if not isinstance(model, Model) or id(model) in closed_models:
+        if id(model) in closed_models:
             continue
         closed_models.add(id(model))
         provider = model.provider

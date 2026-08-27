@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import threading
@@ -13,7 +12,6 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
-    field_validator,
 )
 
 
@@ -35,7 +33,7 @@ class ConfigError(Exception):
 
 
 class PlatformConfig(BaseModel):
-    model_config = ConfigDict(extra="allow", validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     channel: str = "openai"
     api_key: str = ""
@@ -44,27 +42,27 @@ class PlatformConfig(BaseModel):
 
 
 class StageSettings(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     platform: str = ""
     model: str | None = None
     thinking: bool = False
+    streaming: bool = True
     preset: str = ""
     mods: list[str] = Field(default_factory=list)
 
 
 class SessionSettings(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     frontend: StageSettings = Field(default_factory=StageSettings)
     backend: StageSettings = Field(default_factory=StageSettings)
     backend_agents_enabled: bool = True
     nickname: str = "Assistant"
-    streaming: bool = True
 
 
 class AppConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     platforms: dict[str, PlatformConfig] = Field(default_factory=dict)
     session: SessionSettings = Field(default_factory=SessionSettings)
@@ -86,23 +84,18 @@ class PlatformSettings(BaseModel):
     api_key: str = Field(default="", alias="admin_api_key")
     confirm_delete: bool = Field(default=False, alias="admin_confirm_delete")
 
-    @field_validator("api_key", mode="before")
-    @classmethod
-    def normalize_empty_api_key(cls, value: object) -> object:
-        return "" if value is None else value
-
 
 def load_config(path: Path = DATA_PATH) -> AppConfig:
     if not path.exists():
         return AppConfig()
     try:
-        return AppConfig.model_validate(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError, ValidationError) as error:
+        return AppConfig.model_validate_json(path.read_bytes())
+    except (OSError, ValidationError) as error:
         raise ConfigError(path, str(error)) from error
 
 
 def save_config(config: AppConfig, path: Path = DATA_PATH) -> None:
-    payload = json.dumps(config.model_dump(mode="json"), ensure_ascii=False, indent=4)
+    payload = config.model_dump_json(ensure_ascii=False, indent=4)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _WRITE_LOCK:
         temporary_path: Path | None = None

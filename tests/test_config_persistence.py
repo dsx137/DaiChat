@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from pydantic import ValidationError
+
 from src.infrastructure.config import (
     AppConfig,
     PlatformConfig,
@@ -46,13 +48,26 @@ class ConfigPersistenceTests(unittest.TestCase):
                     ),
                     backend_agents_enabled=False,
                     nickname="Tester",
-                    streaming=False,
                 ),
             )
 
             save_config(config, path)
 
             self.assertEqual(load_config(path), config)
+
+    def test_config_models_reject_removed_fields_and_null_api_keys(self) -> None:
+        invalid_models = (
+            (PlatformConfig, {"legacy": True}),
+            (StageSettings, {"streaming_enabled": False}),
+            (SessionSettings, {"streaming": False}),
+            (AppConfig, {"selected_platform": "old"}),
+            (PlatformSettings, {"admin_api_key": None}),
+        )
+
+        for model, payload in invalid_models:
+            with self.subTest(model=model.__name__):
+                with self.assertRaises(ValidationError):
+                    model.model_validate(payload)
 
     def test_save_config_removes_temporary_file_when_fsync_fails(self) -> None:
         with TemporaryDirectory() as directory:

@@ -8,7 +8,9 @@ import threading
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
+from src.core.turns import JsonValue
 from src.infrastructure.config import DATA_DIRECTORY
 
 
@@ -18,6 +20,7 @@ _SECRET: Final = {"apikey", "accesstoken", "refreshtoken", "clientsecret", "pass
 _DATA: Final = re.compile(r"^data:[^;,]+;base64,", re.IGNORECASE)
 DEBUG_PATH: Final = DATA_DIRECTORY / "debug.log"
 _WRITE_LOCK: Final = threading.Lock()
+_JSON_VALUE_ADAPTER: Final = TypeAdapter(JsonValue)
 
 
 def write(text: str) -> None:
@@ -30,7 +33,7 @@ def _key(value: str) -> str:
     return "".join(character for character in value.casefold() if character.isalnum())
 
 
-def _body(request: httpx.Request) -> object:
+def _body(request: httpx.Request) -> JsonValue:
     content_type = request.headers.get("content-type", "").partition(";")[0]
     if content_type != "application/json" and not content_type.endswith("+json"):
         return "[NON-JSON BODY OMITTED]"
@@ -41,12 +44,12 @@ def _body(request: httpx.Request) -> object:
     if not content:
         return "[EMPTY BODY]"
     try:
-        return _redact(json.loads(content))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _redact(_JSON_VALUE_ADAPTER.validate_json(content))
+    except ValueError:
         return "[INVALID JSON BODY OMITTED]"
 
 
-def _redact(value: object, path: tuple[str, ...] = ()) -> object:
+def _redact(value: JsonValue, path: tuple[str, ...] = ()) -> JsonValue:
     match value:
         case dict() as mapping:
             return {

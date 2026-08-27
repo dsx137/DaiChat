@@ -26,6 +26,12 @@ class ContractError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class ModReference:
+    backend_id: str
+    path: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Summary:
     content: str
 
@@ -50,7 +56,7 @@ RawTurn: TypeAlias = UserTurn | AssistantTurn
 class PostTurnSnapshot:
     turn_id: TurnId
     state: JsonObject
-    facts: tuple[str, ...] = ()
+    mods: tuple[ModReference, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,7 +224,7 @@ class Conversation:
         self._raw_history: list[RawTurn] = []
         self.summary: Summary | None = None
         self.compacted_boundary_state: JsonObject | None = None
-        self.compacted_boundary_facts: tuple[str, ...] = ()
+        self.compacted_boundary_mods: tuple[ModReference, ...] | None = None
         self.state: JsonObject = {}
         self.snapshots: list[PostTurnSnapshot] = []
 
@@ -275,26 +281,24 @@ class Conversation:
         self.state = apply_patch(self.state, operations)
 
     def record_snapshot(
-        self, turn_id: TurnId, facts: Sequence[str] | None = None
+        self, turn_id: TurnId, mods: Sequence[ModReference] | None = None
     ) -> None:
         self._turn_index(turn_id, assistant_only=True)
-        snapshot_facts = (
-            tuple(facts) if facts is not None else self.current_facts()
-        )
+        snapshot_mods = tuple(mods) if mods is not None else (self.current_mods() or ())
         for index, current in enumerate(self.snapshots):
             if current.turn_id == turn_id:
                 self.snapshots[index] = PostTurnSnapshot(
                     turn_id,
                     deepcopy(self.state),
-                    current.facts if facts is None else snapshot_facts,
+                    current.mods if mods is None else snapshot_mods,
                 )
                 return
         self.snapshots.append(
-            PostTurnSnapshot(turn_id, deepcopy(self.state), snapshot_facts)
+            PostTurnSnapshot(turn_id, deepcopy(self.state), snapshot_mods)
         )
 
-    def current_facts(self) -> tuple[str, ...]:
-        return self.snapshots[-1].facts if self.snapshots else self.compacted_boundary_facts
+    def current_mods(self) -> tuple[ModReference, ...] | None:
+        return self.snapshots[-1].mods if self.snapshots else self.compacted_boundary_mods
 
     def truncate_from(self, turn_id: TurnId) -> None:
         index = self._turn_index(turn_id)
@@ -317,7 +321,7 @@ class Conversation:
         self._raw_history.clear()
         self.summary = None
         self.compacted_boundary_state = None
-        self.compacted_boundary_facts = ()
+        self.compacted_boundary_mods = None
         self.state = {}
         self.snapshots.clear()
 
