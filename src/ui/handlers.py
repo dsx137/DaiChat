@@ -19,6 +19,7 @@ from src.infrastructure.config import (
 from src.infrastructure.runtime import build_runtime
 from src.ui import chat as ui
 from src.ui import generation
+from src.ui.generation_jobs import generation_jobs
 from src.ui.platforms import platform_settings
 from src.ui.settings import session_settings, settings_tabs
 
@@ -32,16 +33,23 @@ async def start_chat() -> None:
     config = load_config()
     cl.user_session.set("config", config)
     cl.user_session.set(HTTP_VERBOSE_STATE_KEY, False)
-    cl.user_session.set("generation_active", False)
     http_debug.set_verbose(False)
     values = await cl.ChatSettings(settings_tabs(config)).send()
     settings = session_settings(config, values)
-    session = _session_for(config, settings)
+    cl.user_session.set("session_id", context.session.id)
+    session = cl.user_session.get("session")
+    if isinstance(session, ChatSession):
+        generation.reconcile(session)
+        if cl.user_session.get("message_blocks") is None:
+            cl.user_session.set("message_blocks", [])
+    else:
+        session = _session_for(config, settings)
+        cl.user_session.set("generation_active", False)
+        cl.user_session.set("message_blocks", [])
     platform = platform_settings(config, values)
     cl.user_session.set("settings", settings)
     cl.user_session.set("session", session)
     cl.user_session.set("settings_draft", _settings_draft(settings, platform))
-    cl.user_session.set("message_blocks", [])
     save_session_settings(config, settings)
     if settings.frontend.model is None:
         await ui.toast("没有可用的平台或模型，请在设置的“平台管理”中配置。", "warning")
@@ -172,15 +180,22 @@ async def stop_generation() -> None:
             await message.remove()
     session = cl.user_session.get("session")
     if isinstance(session, ChatSession):
+        generation_jobs.cancel(session)
         session.cancel()
+        cl.user_session.set("generation_active", False)
     await ui.toast("已停止生成。")
 
 
 @cl.on_chat_end
 async def end_chat() -> None:
-    session = cl.user_session.get("session")
-    if isinstance(session, ChatSession):
-        await session.aclose()
+    if context.session.to_clear:
+        session = cl.user_session.get("session")
+        cl.user_session.set("session", None)
+        if isinstance(session, ChatSession):
+            generation_jobs.clear(context.session.id, session)
+            await session.aclose()
+        else:
+            generation_jobs.clear(context.session.id)
 
 
 def _session_for(config: AppConfig, settings: SessionSettings) -> ChatSession:

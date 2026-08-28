@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import AsyncIterator
+from gc import collect
 from typing import TypeAlias
 from unittest.mock import AsyncMock, patch
+from weakref import ref
 
 import anyio
 
-from src.core.chat import ChatSession, ProviderError
+from src.core.chat import Attachment, ChatSession, ProviderError, StreamEvent
 from src.core.commands import GenerationIntent
-from src.core.turns import Conversation
+from src.core.turns import Conversation, TurnId
 from src.ui import chat as ui
 from src.ui import generation
+from src.ui.generation_jobs import (
+    GenerationJob,
+    GenerationJobs,
+    GenerationRequest,
+    GenerationResult,
+)
 
 
 class FakeMessage:
@@ -35,10 +44,390 @@ class FakeUserSession:
 
 
 sent_messages: list[FakeMessage] = []
-SessionValue: TypeAlias = ChatSession | list[ui.MessageBlock] | bool | None
+SessionValue: TypeAlias = (
+    ChatSession | list[ui.MessageBlock] | bool | GenerationResult | str | None
+)
+
+
+class UnexpectedProducerError(Exception):
+    pass
 
 
 class GenerationContractTests(unittest.TestCase):
+    def test_terminal_job_releases_session_reference_and_registry_entry(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        session_ref = ref(session)
+        jobs = GenerationJobs()
+
+        async def exercise() -> None:
+            job = jobs.start(
+                session, GenerationRequest("prompt", (), False), "terminal-session"
+            )
+            assert job is not None
+            result = await job.wait()
+            self.assertEqual(result.status, "failed")
+            self.assertIsNone(jobs.get(session))
+            terminal = jobs.take_terminal("terminal-session")
+            self.assertIsNotNone(terminal)
+
+        anyio.run(exercise)
+        del session
+        collect()
+        self.assertIsNone(session_ref())
+
+    def test_cancelled_generation_is_not_rendered_as_success(self) -> None:
+        started = anyio.Event()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                started.set()
+                yield StreamEvent.text("partial")
+                await anyio.sleep_forever()
+
+        async def render(events: AsyncIterator[StreamEvent], block: ui.MessageBlock) -> None:
+            async for event in events:
+                if event.kind == "text":
+                    block.sent = True
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            reply = ui.MessageBlock(FakeMessage("reply"), sent=False)
+            values: dict[str, ChatSession | list[ui.MessageBlock] | bool | None] = {
+                "session": session,
+                "message_blocks": [],
+            }
+            user_session = FakeUserSession(values)
+            generation_run = generation.GenerationRun(reply, "prompt", [], False)
+            with (
+                patch.object(generation, "generation_jobs", GenerationJobs()) as jobs,
+                patch.object(generation.cl, "user_session", user_session),
+                patch.object(generation, "_prepare", AsyncMock(return_value=generation_run)),
+                patch.object(ui, "render_events", render),
+                patch.object(ui, "set_reply_actions", AsyncMock()) as set_actions,
+                patch.object(ui, "toast", AsyncMock()) as toast,
+            ):
+                async with anyio.create_task_group() as task_group:
+                    task_group.start_soon(
+                        generation.run,
+                        GenerationIntent("send", "prompt"),
+                        FakeMessage("source"),
+                    )
+                    await started.wait()
+                    job = jobs.get(session)
+                    assert job is not None
+                    job.cancel()
+
+            set_actions.assert_not_awaited()
+            toast.assert_not_awaited()
+
+        anyio.run(exercise)
+
+    def test_unexpected_producer_error_finishes_as_terminal_failure(self) -> None:
+        class Provider:
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                raise UnexpectedProducerError("unexpected producer failure")
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            job = GenerationJob(Provider(), GenerationRequest("prompt", (), False))
+            job.start()
+            with anyio.fail_after(1):
+                result = await job.wait()
+            self.assertEqual(result.status, "failed")
+            self.assertIsInstance(result.error, ProviderError)
+            self.assertEqual(str(result.error), "unexpected producer failure")
+
+        anyio.run(exercise)
+
+    def test_terminal_result_reconciles_after_subscribers_close(self) -> None:
+        released = anyio.Event()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                yield StreamEvent.text("reply")
+                await released.wait()
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            jobs = GenerationJobs()
+            job = jobs.start(
+                session, GenerationRequest("prompt", (), False), "second-session"
+            )
+            assert job is not None
+            first = job.subscribe()
+            second = job.subscribe()
+            self.assertEqual((await anext(first)).content, "reply")
+            self.assertEqual((await anext(second)).content, "reply")
+            released.set()
+            result = await job.wait()
+            self.assertEqual(result.status, "succeeded")
+            await first.aclose()
+            await second.aclose()
+            values: dict[str, ChatSession | bool | GenerationResult | str | None] = {
+                "session": session,
+                "generation_active": True,
+                "session_id": "second-session",
+            }
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+            ):
+                reconciled = generation.reconcile(session)
+            self.assertIsNotNone(reconciled)
+            assert reconciled is not None
+            self.assertEqual(reconciled.status, "succeeded")
+            self.assertFalse(values["generation_active"])
+            self.assertIsNone(jobs.get(session))
+            self.assertIsNone(jobs.take_terminal("second-session"))
+
+        anyio.run(exercise)
+
+    def test_live_callback_reconciles_retained_job_state(self) -> None:
+        released = anyio.Event()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                yield StreamEvent.text("reply")
+                await released.wait()
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            jobs = GenerationJobs()
+            job = jobs.start(
+                session, GenerationRequest("prompt", (), False), "live-session"
+            )
+            assert job is not None
+            subscriber = job.subscribe()
+            self.assertEqual((await anext(subscriber)).content, "reply")
+            values: dict[str, ChatSession | bool | GenerationResult | str | None] = {
+                "session": session,
+                "generation_active": False,
+                "session_id": "live-session",
+            }
+            user_session = FakeUserSession(values)
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", user_session),
+            ):
+                self.assertIsNone(generation.reconcile(session))
+                self.assertTrue(values["generation_active"])
+                released.set()
+                await job.wait()
+                await subscriber.aclose()
+                result = generation.reconcile(session)
+
+            assert result is not None
+            self.assertEqual(result.status, "succeeded")
+            self.assertFalse(values["generation_active"])
+            self.assertIsNone(jobs.take_terminal("live-session"))
+
+        anyio.run(exercise)
+
+    def test_emitter_loss_does_not_cancel_provider_job(self) -> None:
+        released = anyio.Event()
+        provider_finished = anyio.Event()
+
+        class Provider:
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                yield StreamEvent.step_start("provider")
+                await released.wait()
+                yield StreamEvent.text("reply")
+                provider_finished.set()
+
+        async def exercise() -> None:
+            request = GenerationRequest("prompt", (), False)
+            job = GenerationJob(Provider(), request)
+            job.start()
+            subscriber = job.subscribe()
+            self.assertEqual((await anext(subscriber)).kind, "step_start")
+            await subscriber.aclose()
+            released.set()
+            result = await job.wait()
+            self.assertEqual(result.status, "succeeded")
+            self.assertTrue(provider_finished.is_set())
+
+        anyio.run(exercise)
+
+    def test_explicit_job_stop_cancels_provider_work(self) -> None:
+        started = anyio.Event()
+        cancelled = anyio.Event()
+
+        class Provider:
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                started.set()
+                try:
+                    await anyio.sleep_forever()
+                except anyio.get_cancelled_exc_class():
+                    cancelled.set()
+                    raise
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            request = GenerationRequest("prompt", (), False)
+            job = GenerationJob(Provider(), request)
+            job.start()
+            await started.wait()
+            job.cancel()
+            result = await job.wait()
+            self.assertEqual(result.status, "cancelled")
+            self.assertTrue(cancelled.is_set())
+
+        anyio.run(exercise)
+
+    def test_generation_jobs_reject_a_second_active_job(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        request = GenerationRequest("prompt", (), False)
+        jobs = GenerationJobs()
+
+        async def exercise() -> None:
+            first = jobs.start(session, request)
+            assert first is not None
+            self.assertIsNone(jobs.start(session, request))
+            self.assertIs(jobs.get(session), first)
+            result = await first.wait()
+            self.assertEqual(result.status, "failed")
+            self.assertFalse(jobs.active(session))
+
+        anyio.run(exercise)
+
+    def test_provider_failure_is_retained_on_the_job(self) -> None:
+        class Provider:
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                raise ProviderError("provider unavailable")
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            job = GenerationJob(
+                Provider(), GenerationRequest("prompt", (), False)
+            )
+            job.start()
+            with self.assertRaisesRegex(ProviderError, "provider unavailable"):
+                async for _ in job.subscribe():
+                    pass
+            result = await job.wait()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(str(result.error), "provider unavailable")
+
+        anyio.run(exercise)
+
+    def test_session_cancel_reaches_job_before_events_assigns_session_task(self) -> None:
+        started = anyio.Event()
+        cancelled = anyio.Event()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                started.set()
+                try:
+                    await anyio.sleep_forever()
+                except anyio.get_cancelled_exc_class():
+                    cancelled.set()
+                    raise
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            jobs = GenerationJobs()
+            job = jobs.start(session, GenerationRequest("prompt", (), False))
+            assert job is not None
+            session.cancel()
+            with anyio.fail_after(1):
+                result = await job.wait()
+            self.assertEqual(result.status, "cancelled")
+            self.assertTrue(cancelled.is_set() or not started.is_set())
+
+        anyio.run(exercise)
+
+    def test_active_reservation_lasts_until_subscriber_closes(self) -> None:
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                yield StreamEvent.text("reply")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            jobs = GenerationJobs()
+            job = jobs.start(session, GenerationRequest("prompt", (), False))
+            assert job is not None
+            subscriber = job.subscribe()
+            self.assertEqual((await anext(subscriber)).content, "reply")
+            await job.wait()
+            self.assertTrue(jobs.active(session))
+            await subscriber.aclose()
+            self.assertFalse(jobs.active(session))
+
+        anyio.run(exercise)
+
     def test_new_conversation_has_no_generated_turns(self) -> None:
         self.assertEqual(Conversation().raw_history, ())
 

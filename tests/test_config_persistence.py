@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,13 @@ from src.infrastructure.config import (
 
 
 class ConfigPersistenceTests(unittest.TestCase):
+    def test_chainlit_project_session_timeout_is_one_day(self) -> None:
+        config_path = Path(__file__).parents[1] / ".chainlit" / "config.toml"
+
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(config["project"]["session_timeout"], 86400)
+
     def test_config_round_trip_persists_nested_session(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"

@@ -10,6 +10,7 @@ from src.core.commands import GenerationIntent
 from src.core.messages import Attachment, Message
 from src.core.turns import TurnId
 from src.ui import chat as ui
+from src.ui.generation_jobs import GenerationRequest, GenerationResult, generation_jobs
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +23,23 @@ class GenerationRun:
     continuation_turn_id: TurnId | None = None
 
 
+def reconcile(session: ChatSession) -> GenerationResult | None:
+    job = generation_jobs.get(session)
+    if job is None:
+        session_id = cl.user_session.get("session_id")
+        result = (
+            generation_jobs.take_terminal(session_id)
+            if isinstance(session_id, str)
+            else None
+        )
+        cl.user_session.set("generation_active", False)
+        cl.user_session.set("generation_result", result)
+        return result
+    cl.user_session.set("generation_active", job.running)
+    cl.user_session.set("generation_result", job.result)
+    return job.result
+
+
 async def run(
     intent: GenerationIntent,
     source: cl.Message | None = None,
@@ -32,31 +50,60 @@ async def run(
     if not isinstance(session, ChatSession):
         await ui.toast("会话未初始化，请重新打开聊天。", "error")
         return
-    if cl.user_session.get("generation_active", False):
+    reconcile(session)
+    if not generation_jobs.reserve(session):
         await ui.toast("当前回复仍在生成，请稍后再试。", "warning")
         return
-    generation = await _prepare(
-        intent,
-        session,
-        message_blocks,
-        source,
-        action_message_id,
-    )
-    if generation is None:
-        return
+    reserved = True
+    try:
+        generation = await _prepare(
+            intent,
+            session,
+            message_blocks,
+            source,
+            action_message_id,
+        )
+        if generation is None:
+            return
+        request = GenerationRequest(
+            generation.prompt,
+            tuple(generation.attachments),
+            generation.continuing,
+            generation.replacement_turn_id,
+            generation.continuation_turn_id,
+        )
+        session_id = cl.user_session.get("session_id")
+        job = generation_jobs.start(
+            session,
+            request,
+            session_id if isinstance(session_id, str) else None,
+        )
+        assert job is not None
+        reserved = False
+    finally:
+        if reserved:
+            generation_jobs.release(session)
     cl.user_session.set("generation_active", True)
     provider_error: ProviderError | None = None
+    succeeded = False
+    cancelled = False
     try:
-        await ui.render_events(
-            session.events(
-                generation.prompt,
-                generation.attachments,
-                generation.continuing,
-                replacement_turn_id=generation.replacement_turn_id,
-                continuation_turn_id=generation.continuation_turn_id,
-            ),
-            generation.reply,
-        )
+        await ui.render_events(job.subscribe(), generation.reply)
+        result = job.result
+        if result is not None:
+            match result.status:
+                case "running":
+                    raise AssertionError("completed renderer has a running job")
+                case "succeeded":
+                    succeeded = True
+                case "cancelled":
+                    cancelled = True
+                case "failed":
+                    error = result.error
+                    assert error is not None
+                    raise error
+                case unreachable:
+                    assert_never(unreachable)
     except ProviderError as error:
         provider_error = error
         await cl.Message(
@@ -66,8 +113,17 @@ async def run(
         await ui.toast(f"模型请求失败：{error}", "error")
     finally:
         messages = session.conversation.messages()
-        failed = provider_error is not None or not generation.reply.sent
-        if failed:
+        failed = provider_error is not None or (
+            not succeeded and not cancelled and not generation.reply.sent
+        )
+        if cancelled:
+            if (
+                not generation.continuing
+                and generation.reply.sent
+                and generation.reply not in message_blocks
+            ):
+                message_blocks.append(generation.reply)
+        elif failed:
             if generation.reply in message_blocks:
                 message_blocks.remove(generation.reply)
                 await generation.reply.remove()
@@ -75,7 +131,7 @@ async def run(
                 await generation.reply.remove()
             if provider_error is None:
                 await ui.toast("模型请求失败：Empty response from chat", "error")
-        else:
+        elif succeeded or generation.reply.sent:
             if not generation.continuing and generation.reply not in message_blocks:
                 message_blocks.append(generation.reply)
             while len(message_blocks) > len(messages):

@@ -3,10 +3,12 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import anyio
 
+from src.core.chat import ChatSession
 from src.infrastructure.config import (
     AppConfig,
     PlatformConfig,
@@ -19,6 +21,80 @@ from src.ui.settings import settings_tabs
 
 
 class SettingsHandlerTests(unittest.TestCase):
+    def test_stop_generation_cancels_active_job_and_reconciles_state(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        jobs = MagicMock()
+        values = {"session": session, "generation_active": True}
+        user_session = MagicMock()
+        user_session.get.side_effect = lambda key, default=None: values.get(key, default)
+        user_session.set.side_effect = values.__setitem__
+
+        with (
+            patch.object(handlers, "generation_jobs", jobs),
+            patch.object(handlers.cl, "user_session", user_session),
+            patch.object(handlers.chat_context, "get", return_value=[]),
+            patch.object(session, "cancel") as cancel,
+            patch.object(handlers.ui, "toast", AsyncMock()),
+        ):
+            anyio.run(handlers.stop_generation)
+
+        jobs.cancel.assert_called_once_with(session)
+        cancel.assert_called_once_with()
+        self.assertFalse(values["generation_active"])
+
+    def test_end_chat_keeps_user_session_for_reconnection(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        session_values = {"session": session}
+        user_session = MagicMock()
+        user_session.get.side_effect = lambda key, default=None: session_values.get(
+            key, default
+        )
+        user_session.set.side_effect = session_values.__setitem__
+
+        with (
+            patch.object(
+                handlers,
+                "context",
+                SimpleNamespace(session=SimpleNamespace(id="session-1", to_clear=False)),
+            ),
+            patch.object(handlers.cl, "user_session", user_session),
+            patch.object(session, "cancel") as cancel,
+            patch.object(session, "aclose", AsyncMock()) as close,
+        ):
+            anyio.run(handlers.end_chat)
+
+        cancel.assert_not_called()
+        close.assert_not_awaited()
+        self.assertIs(session_values["session"], session)
+
+    def test_end_chat_closes_user_session_once_on_explicit_clear(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        session_values = {"session": session}
+        user_session = MagicMock()
+        user_session.get.side_effect = lambda key, default=None: session_values.get(
+            key, default
+        )
+        user_session.set.side_effect = session_values.__setitem__
+        close = AsyncMock()
+        jobs = MagicMock()
+
+        with (
+            patch.object(
+                handlers,
+                "context",
+                SimpleNamespace(session=SimpleNamespace(id="session-2", to_clear=True)),
+            ),
+            patch.object(handlers.cl, "user_session", user_session),
+            patch.object(handlers, "generation_jobs", jobs),
+            patch.object(session, "aclose", close),
+        ):
+            anyio.run(handlers.end_chat)
+            anyio.run(handlers.end_chat)
+
+        close.assert_awaited_once_with()
+        jobs.clear.assert_has_calls([call("session-2", session), call("session-2")])
+        self.assertIsNone(session_values["session"])
+
     def test_settings_tabs_have_required_labels_and_control_ownership(self) -> None:
         config = AppConfig(
             platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
@@ -99,6 +175,13 @@ class SettingsHandlerTests(unittest.TestCase):
             with (
                 patch.object(handlers, "load_config", return_value=config) as load,
                 patch.object(handlers, "save_session_settings", side_effect=persist) as save,
+                patch.object(
+                    handlers,
+                    "context",
+                    SimpleNamespace(
+                        session=SimpleNamespace(id="start-session", to_clear=False)
+                    ),
+                ),
                 patch.object(handlers.cl, "user_session", user_session),
                 patch.object(handlers.cl, "ChatSettings", return_value=chat_settings),
                 patch.object(handlers.ui, "toast", AsyncMock()),
@@ -108,6 +191,7 @@ class SettingsHandlerTests(unittest.TestCase):
             load.assert_called_once_with()
             save.assert_called_once()
             self.assertEqual(load_config(path).session, SessionSettings())
+            self.assertIsInstance(session_values["session"], ChatSession)
             anyio.run(session_values["session"].aclose)
 
     def test_edit_settings_loads_config_and_refreshes_platform_form(self) -> None:
@@ -150,7 +234,8 @@ class SettingsHandlerTests(unittest.TestCase):
                 "nickname": "Tester",
             }
             user_session = MagicMock()
-            session_values = {"config": config}
+            session = ChatSession("Existing", streaming=False)
+            session_values = {"config": config, "session": session}
             user_session.get.side_effect = lambda key, default=None: session_values.get(
                 key, default
             )
@@ -173,4 +258,6 @@ class SettingsHandlerTests(unittest.TestCase):
             self.assertEqual(persisted.platforms["primary"].api_key, "key")
             self.assertEqual(persisted.session.frontend.model, "model-a")
             self.assertEqual(persisted.session.nickname, "Tester")
-            anyio.run(session_values["session"].aclose)
+            self.assertIs(session_values["session"], session)
+            self.assertEqual(session.nickname, "Tester")
+            anyio.run(session.aclose)
