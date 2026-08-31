@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import dataclass
 from datetime import datetime
@@ -7,7 +8,6 @@ from datetime import datetime
 from src.core.chat import ChatSession
 from src.core.context import (
     BackendProjectionContext,
-    ContextContractError,
     CurrentUserInput,
     ProjectionInput,
     project_prompt,
@@ -59,10 +59,6 @@ class FakePydanticToolMessage:
 
 
 class DeterministicProjectionTests(unittest.TestCase):
-    def test_backend_projection_context_rejects_blank_mods(self) -> None:
-        with self.assertRaises(ContextContractError):
-            BackendProjectionContext(("   ",), {})
-
     def test_project_prompt_strips_hidden_and_thinking_preset_sections(self) -> None:
         conversation = Conversation()
         input = ProjectionInput(
@@ -75,7 +71,7 @@ class DeterministicProjectionTests(unittest.TestCase):
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
             frontend_mod_expansion="",
-            backend_context=BackendProjectionContext((), {}),
+            backend_context=BackendProjectionContext([], {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
@@ -97,7 +93,7 @@ class DeterministicProjectionTests(unittest.TestCase):
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
             frontend_mod_expansion="",
-            backend_context=BackendProjectionContext((), {}),
+            backend_context=BackendProjectionContext([], {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
@@ -122,26 +118,41 @@ class DeterministicProjectionTests(unittest.TestCase):
         self.assertEqual(transaction.raw_history[0].attachments, (attachment,))
         self.assertIs(transaction.raw_history[0].attachments[0], attachment)
 
-    def test_project_prompt_exposes_loaded_mods_and_state(self) -> None:
+    def test_project_prompt_exposes_mod_tree_and_state(self) -> None:
+        mods = [
+            {
+                "name": "Root",
+                "status": "loaded",
+                "desc": "Root description",
+                "info": "root info",
+                "details": [
+                    {
+                        "name": "Child",
+                        "status": "unloaded",
+                        "desc": "Child description",
+                        "info": "UNLOADED",
+                        "details": "UNLOADED",
+                    }
+                ],
+            }
+        ]
         projection = project_prompt(
             ProjectionInput(
                 conversation=Conversation(),
-                preset="system:\nBASE",
+                preset="",
                 default_nickname="Default",
                 current_user=CurrentUserInput("CURRENT"),
                 frontend_mod_expansion="",
-                backend_context=BackendProjectionContext(
-                    ("Root: description\nroot info",),
-                    {"scene": {"location": "dock"}},
-                ),
+                backend_context=BackendProjectionContext(mods, {"scene": {"location": "dock"}}),
                 timestamp=datetime(2026, 8, 21, 12, 34, 56),
             )
         )
 
-        self.assertIn('"mods":["Root: description\\nroot info"]', projection.system)
-        self.assertIn('"state":{"scene":{"location":"dock"}}', projection.system)
+        payload = json.loads(projection.system)
+        self.assertEqual(payload["mods"], mods)
+        self.assertEqual(payload["state"], {"scene": {"location": "dock"}})
 
-    def test_transaction_snapshot_restores_loaded_mods(self) -> None:
+    def test_transaction_snapshot_restores_mod_references(self) -> None:
         conversation = Conversation(lambda: TurnId("turn-1"))
         turn_id = conversation.append_user("USER")
         conversation.append_assistant(turn_id, "ASSISTANT")

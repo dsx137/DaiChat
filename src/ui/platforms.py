@@ -30,7 +30,11 @@ def platform_settings(
     if values is None:
         action = "add" if not config.platforms else "edit"
         return PlatformSettings.model_validate(_platform_defaults(config, action))
-    settings = PlatformSettings.model_validate(values)
+    normalized_values = dict(values)
+    for key in ("admin_name", "admin_base_url", "admin_api_key"):
+        if normalized_values.get(key) is None:
+            normalized_values[key] = ""
+    settings = PlatformSettings.model_validate(normalized_values)
     if reset or (settings.action != "add" and settings.platform not in config.platforms):
         return PlatformSettings.model_validate(
             _platform_defaults(config, settings.action, settings.platform)

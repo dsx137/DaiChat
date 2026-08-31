@@ -98,7 +98,13 @@ async def process_command(
             result = await session.replace_reply(" ".join(content))
             if not result.changed:
                 return CommandResult(message="Chat history too short.")
-            return CommandResult(message=result.warning or "Reply changed.")
+            if result.warning is not None:
+                return CommandResult(message=result.warning)
+            if result.success_detail is not None:
+                return CommandResult(
+                    message=f"Reply changed.\n\n{result.success_detail}"
+                )
+            return CommandResult(message="Reply changed.")
         case ["/handoff"]:
             return CommandResult(
                 generation=GenerationIntent("send", f"{command_name}\n{HANDOFF_PROMPT}")

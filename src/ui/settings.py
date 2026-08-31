@@ -194,7 +194,16 @@ def _session_defaults(config: AppConfig) -> JsonObject:
 
 
 def _resolved_stage(config: AppConfig, settings: StageSettings) -> StageSettings:
-    selected = resolve_model(config, settings.platform, settings.model) or first_model(config)
+    if settings.platform in config.platforms and not model_choices(
+        config, settings.platform
+    ):
+        return settings.model_copy(update={"model": None})
+    selected = resolve_model(config, settings.platform, settings.model)
+    if selected is None and settings.platform in config.platforms:
+        models = model_choices(config, settings.platform)
+        if models:
+            selected = settings.platform, models[0]
+    selected = selected or first_model(config)
     if selected is None:
         return settings.model_copy(update={"platform": "", "model": None})
     platform, model = selected

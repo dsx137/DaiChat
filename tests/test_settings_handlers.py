@@ -17,10 +17,28 @@ from src.infrastructure.config import (
     save_session_settings,
 )
 from src.ui import handlers
+from src.ui.platforms import platform_settings
 from src.ui.settings import settings_tabs
 
 
 class SettingsHandlerTests(unittest.TestCase):
+    def test_platform_settings_treats_empty_text_inputs_as_blank(self) -> None:
+        values = {
+            "admin_action": "add",
+            "admin_name": None,
+            "admin_channel": "openai",
+            "admin_models": [],
+            "admin_base_url": None,
+            "admin_api_key": None,
+            "admin_confirm_delete": False,
+        }
+
+        settings = platform_settings(AppConfig(), values)
+
+        self.assertEqual(settings.name, "")
+        self.assertEqual(settings.base_url, "")
+        self.assertEqual(settings.api_key, "")
+
     def test_stop_generation_cancels_active_job_and_reconciles_state(self) -> None:
         session = ChatSession("Tester", streaming=False)
         jobs = MagicMock()

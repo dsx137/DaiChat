@@ -87,8 +87,10 @@ async def update_settings(values: JsonObject) -> None:
     settings = session_settings(config, values)
     current_session = cl.user_session.get("session")
     if isinstance(current_session, ChatSession):
+        runtime, catalog = build_runtime(config, settings)
         await current_session.reconfigure(
-            build_runtime(config, settings),
+            runtime,
+            catalog,
             settings.frontend.streaming,
             settings.frontend.preset,
         )
@@ -199,10 +201,12 @@ async def end_chat() -> None:
 
 
 def _session_for(config: AppConfig, settings: SessionSettings) -> ChatSession:
+    runtime, catalog = build_runtime(config, settings)
     return ChatSession(
         settings.nickname or DEFAULT_NICKNAME,
         settings.frontend.streaming,
-        runtime=build_runtime(config, settings),
+        runtime=runtime,
+        catalog=catalog,
     )
 
 

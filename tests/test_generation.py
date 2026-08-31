@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import AsyncIterator
+from contextlib import redirect_stderr
 from gc import collect
+from io import StringIO
 from typing import TypeAlias
 from unittest.mock import AsyncMock, patch
 from weakref import ref
 
 import anyio
+from pydantic_ai import Agent
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from src.core.chat import Attachment, ChatSession, ProviderError, StreamEvent
 from src.core.commands import GenerationIntent
 from src.core.turns import Conversation, TurnId
+from src.infrastructure.runtime import StageAgents, TurnRuntime
 from src.ui import chat as ui
 from src.ui import generation
 from src.ui.generation_jobs import (
@@ -321,6 +327,91 @@ class GenerationContractTests(unittest.TestCase):
             self.assertTrue(cancelled.is_set())
 
         anyio.run(exercise)
+
+    def test_cancelling_scope_backed_stream_finishes_as_cancelled(self) -> None:
+        entered = anyio.Event()
+        closed = anyio.Event()
+
+        class Provider:
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                with anyio.CancelScope():
+                    entered.set()
+                    try:
+                        yield StreamEvent.text("reply")
+                        await anyio.sleep_forever()
+                    finally:
+                        closed.set()
+
+        async def exercise() -> None:
+            job = GenerationJob(Provider(), GenerationRequest("prompt", (), False))
+            job.start()
+            await entered.wait()
+            job.cancel()
+            result = await job.wait()
+            self.assertIsNone(result.error)
+            self.assertEqual(result.status, "cancelled")
+            self.assertTrue(closed.is_set())
+
+        anyio.run(exercise)
+
+    def test_cancelling_pydantic_graph_run_finishes_without_finalizer_error(self) -> None:
+        entered = anyio.Event()
+        finalized = anyio.Event()
+        stderr = StringIO()
+
+        async def stream_function(*_args: object) -> AsyncIterator[str]:
+            with anyio.CancelScope():
+                entered.set()
+                try:
+                    yield "first"
+                    await anyio.sleep_forever()
+                finally:
+                    finalized.set()
+
+        async def exercise() -> tuple[GenerationResult, GenerationJob]:
+            runtime = TurnRuntime(
+                stage_agents=StageAgents(
+                    assembler=None,
+                    chatter=Agent(FunctionModel(stream_function=stream_function)),
+                    scriber=None,
+                    compactor=None,
+                    assembler_limits=UsageLimits(),
+                    chatter_limits=UsageLimits(),
+                    scriber_limits=UsageLimits(),
+                    compactor_limits=UsageLimits(),
+                ),
+                backend_agents_enabled=False,
+            )
+            session = ChatSession("Tester", streaming=True, runtime=runtime)
+            job = GenerationJob(session, GenerationRequest("prompt", (), False))
+            job.start()
+            await entered.wait()
+            job.cancel()
+            with anyio.fail_after(1):
+                result = await job.wait()
+            self.assertTrue(finalized.is_set())
+            await session.aclose()
+            return result, job
+
+        with redirect_stderr(stderr):
+            result, job = anyio.run(
+                exercise, backend="asyncio", backend_options={"debug": True}
+            )
+            collect()
+
+        self.assertEqual(result.status, "cancelled")
+        self.assertIsNone(result.error)
+        self.assertIsNone(job._task)
+        self.assertNotIn("Attempted to exit a cancel scope", stderr.getvalue())
+        self.assertNotIn("Task exception was never retrieved", stderr.getvalue())
 
     def test_generation_jobs_reject_a_second_active_job(self) -> None:
         session = ChatSession("Tester", streaming=False)

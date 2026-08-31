@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from typing import TypedDict
 
 from src.core.messages import Message, Role
-from src.core.turns import Conversation, JsonObject
+from src.core.turns import Conversation, JsonObject, ModReference
+from src.infrastructure.mods import ModCatalog
 
 _MAX_HISTORY_MESSAGES = 32
 _MAX_MESSAGE_CHARS = 4_000
@@ -17,11 +18,15 @@ class BackendHistoryEntry(TypedDict):
     content: str
 
 
+def _empty_catalog() -> ModCatalog:
+    return ModCatalog((), {})
+
+
 @dataclass(slots=True)
 class BackendContext:
     conversation_history: tuple[BackendHistoryEntry, ...] = ()
     state: JsonObject = field(default_factory=dict)
-    mods: tuple[str, ...] = ()
+    catalog: ModCatalog = field(default_factory=_empty_catalog)
     current_reply: str = ""
 
     def update(
@@ -62,11 +67,13 @@ class BackendContext:
             current_reply,
         )
 
-    def set_mods(self, mods: Sequence[str]) -> None:
-        self.mods = tuple(mod.strip() for mod in mods if mod.strip())
+    def restore_catalog(self, references: tuple[ModReference, ...] | None) -> None:
+        self.catalog.restore(references)
 
-    def reset(self) -> None:
+    def reset(self, catalog: ModCatalog | None = None) -> None:
+        if catalog is not None:
+            self.catalog = catalog
         self.conversation_history = ()
         self.state = {}
-        self.mods = ()
         self.current_reply = ""
+        self.catalog.restore(None)

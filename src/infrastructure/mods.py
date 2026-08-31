@@ -10,7 +10,7 @@ import yaml
 
 
 from src.core.text import replace_placeholder
-from src.core.turns import ModReference
+from src.core.turns import JsonObject, ModReference
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,19 +49,19 @@ _MOD_DOCUMENT_ADAPTER = TypeAdapter(
 
 
 class ModAccessError(Exception):
-    def __init__(self, backend_id: str, path: str, reason: str) -> None:
+    def __init__(self, backend_id: str, path: tuple[str, ...], reason: str) -> None:
         self.backend_id = backend_id
         self.path = path
         self.reason = reason
         super().__init__(reason)
 
     def __str__(self) -> str:
-        location = self.backend_id if not self.path else f"{self.backend_id}:{self.path}"
+        location = self.backend_id if not self.path else f"{self.backend_id}:{self.path!r}"
         return f"Cannot access backend mod {location}: {self.reason}"
 
 
 @dataclass(slots=True)
-class BackendCatalog:
+class ModCatalog:
     entries: tuple[BackendEntry, ...]
     _resources: Mapping[str, ModPart]
     _loaded: list[ModReference] = field(default_factory=list, init=False, repr=False)
@@ -73,74 +73,105 @@ class BackendCatalog:
     def loaded_references(self) -> tuple[ModReference, ...]:
         return tuple(self._loaded)
 
-    @property
-    def loaded_mods(self) -> tuple[str, ...]:
-        return tuple(self.render(reference) for reference in self._loaded)
-
-    def catalog_index(self) -> str:
-        return "\n".join(
-            f"- {entry.id}: {entry.description}" for entry in self.entries
-        )
+    def to_tree(self) -> list[JsonObject]:
+        return [
+            _project_mod_part(
+                self._resources[entry.id], ModReference(entry.id), self._loaded
+            )
+            for entry in self.entries
+        ]
 
     def restore(self, references: tuple[ModReference, ...] | None) -> None:
-        restored = (
-            tuple(ModReference(entry.id) for entry in self.entries)
+        loaded = [ModReference(entry.id) for entry in self.entries]
+        canonical = (
+            []
             if references is None
-            else references
+            else [
+                self._resolve(reference.backend_id, reference.path)
+                for reference in references
+            ]
         )
-        self._loaded = []
-        for reference in restored:
-            self._resolve_reference(reference.backend_id, reference.path)
-            if reference not in self._loaded:
-                self._loaded.append(reference)
+        for reference in sorted(canonical, key=lambda candidate: len(candidate.path)):
+            if reference not in loaded:
+                loaded.append(reference)
+        for reference in loaded:
+            self._require_loaded_ancestors(reference, loaded)
+        self._loaded = loaded
 
-    def load(self, backend_id: str, *, path: str = "") -> str:
-        reference = self._resolve(backend_id, path)
+    def load(self, backend_id: str, *, path: tuple[str, ...] = ()) -> str:
+        reference = self._resolve(backend_id, path, loaded=self._loaded)
+        self._require_loaded_ancestors(reference, self._loaded)
         if reference not in self._loaded:
             self._loaded.append(reference)
         return self.render(reference)
 
-    def drop(self, backend_id: str, *, path: str = "") -> str:
-        reference = self._resolve(backend_id, path)
-        if reference in self._loaded:
-            self._loaded.remove(reference)
+    def drop(self, backend_id: str, *, path: tuple[str, ...] = ()) -> str:
+        reference = self._resolve(backend_id, path, loaded=self._loaded)
+        if not reference.path:
+            raise ModAccessError(backend_id, path, "root cannot be dropped")
+        self._require_loaded_ancestors(reference, self._loaded, error_path=path)
+        self._loaded = [
+            loaded
+            for loaded in self._loaded
+            if loaded.backend_id != reference.backend_id
+            or loaded.path[: len(reference.path)] != reference.path
+        ]
         location = reference.backend_id
-        if reference.path:
-            location = f"{location}:{'/'.join(reference.path)}"
+        location = f"{location}:{'/'.join(reference.path)}"
         return f"Dropped {location}"
 
     def render(self, reference: ModReference) -> str:
         return _render_part(self._resolve_reference(reference.backend_id, reference.path))
 
-    def _resolve(self, backend_id: str, path: str) -> ModReference:
-        try:
-            parts = _path_parts(path)
-        except ValueError as error:
-            raise ModAccessError(backend_id, path, str(error)) from None
+    def _resolve(
+        self,
+        backend_id: str,
+        path: tuple[str, ...],
+        *,
+        loaded: list[ModReference] | None = None,
+    ) -> ModReference:
         resource = self._resources.get(backend_id)
         if resource is None:
             raise ModAccessError(backend_id, path, "resource is not selected")
-        canonical: list[str] = []
+        reference = ModReference(backend_id)
         target = resource
-        for segment in parts:
+        for segment in path:
+            if loaded is not None and reference not in loaded:
+                raise ModAccessError(backend_id, path, "parent section is not loaded")
             child = _child_at(target, segment)
             if child is None:
                 raise ModAccessError(backend_id, path, "section was not found")
-            canonical.append(child.name)
+            reference = ModReference(backend_id, reference.path + (child.name,))
             target = child
-        return ModReference(backend_id, tuple(canonical))
+        return reference
 
     def _resolve_reference(
         self, backend_id: str, path: tuple[str, ...]
     ) -> ModPart:
         resource = self._resources.get(backend_id)
         if resource is None:
-            raise ModAccessError(backend_id, "/".join(path), "resource is not selected")
+            raise ModAccessError(backend_id, path, "resource is not selected")
         target = _resource_at(resource, path)
         if target is None:
-            raise ModAccessError(backend_id, "/".join(path), "section was not found")
+            raise ModAccessError(backend_id, path, "section was not found")
         return target
 
+    def _require_loaded_ancestors(
+        self,
+        reference: ModReference,
+        loaded: list[ModReference],
+        *,
+        error_path: tuple[str, ...] | None = None,
+    ) -> None:
+        if any(
+            ModReference(reference.backend_id, reference.path[:depth]) not in loaded
+            for depth in range(len(reference.path))
+        ):
+            raise ModAccessError(
+                reference.backend_id,
+                error_path if error_path is not None else reference.path,
+                "parent section is not loaded",
+            )
 
 def discover_frontend_mods(
     directory: Path, values: Mapping[str, str]
@@ -166,7 +197,7 @@ def build_backend_catalog(
     directory: Path,
     selected: tuple[str, ...] | list[str],
     values: Mapping[str, str],
-) -> BackendCatalog:
+) -> ModCatalog:
     resources: dict[str, ModPart] = {}
     entries: list[BackendEntry] = []
     for identifier in selected:
@@ -181,7 +212,7 @@ def build_backend_catalog(
                 raise ValueError(f"Duplicate backend mod root name: {resource_id}")
             resources[resource_id] = resource
             entries.append(BackendEntry(resource_id, resource.name, resource.desc))
-    return BackendCatalog(tuple(entries), resources)
+    return ModCatalog(tuple(entries), resources)
 
 
 def _replace_mod_part(part: ModPart, values: Mapping[str, str]) -> ModPart:
@@ -203,17 +234,6 @@ def _replace_mod_part(part: ModPart, values: Mapping[str, str]) -> ModPart:
     )
 
 
-def _path_parts(path: str) -> tuple[str, ...]:
-    if not path:
-        return ()
-    if "\\" in path or "\x00" in path:
-        raise ValueError("unsafe path")
-    parts = tuple(path.split("/"))
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ValueError("unsafe path")
-    return parts
-
-
 def _resource_at(resource: ModPart, parts: tuple[str, ...]) -> ModPart | None:
     if not parts:
         return resource
@@ -225,9 +245,6 @@ def _child_at(resource: ModPart, segment: str) -> ModPart | None:
     children = resource.details
     if children is None:
         return None
-    if segment.isascii() and segment.isdecimal():
-        index = int(segment)
-        return children[index] if index < len(children) else None
     return next(
         (child for child in children if _child_name_matches(child, segment)),
         None,
@@ -236,6 +253,37 @@ def _child_at(resource: ModPart, segment: str) -> ModPart | None:
 
 def _child_name_matches(child: ModPart, segment: str) -> bool:
     return child.name.casefold() == segment.casefold()
+
+
+def _project_mod_part(
+    part: ModPart, reference: ModReference, loaded: list[ModReference]
+) -> JsonObject:
+    if reference not in loaded:
+        return {
+            "name": part.name,
+            "status": "unloaded",
+            "desc": part.desc,
+            "info": "UNLOADED",
+            "details": "UNLOADED",
+        }
+    return {
+        "name": part.name,
+        "status": "loaded",
+        "desc": part.desc,
+        "info": part.info if part.info is not None else "NONE",
+        "details": (
+            []
+            if part.details is None
+            else [
+                _project_mod_part(
+                    child,
+                    ModReference(reference.backend_id, reference.path + (child.name,)),
+                    loaded,
+                )
+                for child in part.details
+            ]
+        ),
+    }
 
 
 def _render_part(part: ModPart) -> str:

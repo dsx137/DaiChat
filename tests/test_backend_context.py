@@ -1,19 +1,40 @@
 from __future__ import annotations
 
 import unittest
+from copy import deepcopy
 
 from src.core.backend_context import BackendContext
 from src.core.messages import Message, Role
-from src.core.turns import Conversation, Summary
+from src.core.turns import Conversation, ModReference, Summary
+from src.infrastructure.mods import BackendEntry, ModCatalog, ModPart
 
 
 class BackendContextTests(unittest.TestCase):
-    def test_set_mods_keeps_nonblank_loaded_parts(self) -> None:
-        context = BackendContext()
+    def test_catalog_is_the_only_mod_state_and_reset_restores_its_roots(self) -> None:
+        catalog = _catalog()
+        context = BackendContext(catalog=catalog)
 
-        context.set_mods((" Root info ", "", "Child info"))
+        catalog.load("Root", path=("Child",))
+        context.reset()
 
-        self.assertEqual(context.mods, ("Root info", "Child info"))
+        self.assertIs(context.catalog, catalog)
+        self.assertFalse(hasattr(context, "mods"))
+        self.assertEqual(context.catalog.loaded_references, (ModReference("Root"),))
+
+    def test_context_copy_preserves_catalog_references_independently(self) -> None:
+        catalog = _catalog()
+        context = BackendContext(catalog=catalog)
+        catalog.load("Root", path=("Child",))
+
+        copied = deepcopy(context)
+        copied.reset()
+
+        self.assertIsNot(copied.catalog, catalog)
+        self.assertEqual(
+            context.catalog.loaded_references,
+            (ModReference("Root"), ModReference("Root", ("Child",))),
+        )
+        self.assertEqual(copied.catalog.loaded_references, (ModReference("Root"),))
 
     def test_update_keeps_recent_bounded_conversation_and_reply(self) -> None:
         context = BackendContext()
@@ -48,16 +69,33 @@ class BackendContextTests(unittest.TestCase):
         )
 
     def test_reset_clears_shared_context(self) -> None:
+        catalog = _catalog()
         context = BackendContext(
             conversation_history=({"role": "user", "content": "hello"},),
             state={"chapter": 1},
-            mods=("Root info",),
             current_reply="reply",
+            catalog=catalog,
         )
 
         context.reset()
 
         self.assertEqual(context.conversation_history, ())
         self.assertEqual(context.state, {})
-        self.assertEqual(context.mods, ())
+        self.assertEqual(context.catalog.loaded_references, (ModReference("Root"),))
         self.assertEqual(context.current_reply, "")
+
+
+def _catalog() -> ModCatalog:
+    return ModCatalog(
+        (BackendEntry("Root", "Root", "Root description"),),
+        {
+            "Root": ModPart(
+                name="Root",
+                desc="Root description",
+                info="root info",
+                details=(
+                    ModPart(name="Child", desc="Child description", info="child info"),
+                ),
+            )
+        },
+    )

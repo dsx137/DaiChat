@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from html import escape
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeVar, assert_never
 
 from pydantic import BaseModel
 from pydantic_ai.messages import (
@@ -18,6 +19,8 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+
+from src.core.turns import DeleteOperation, MergeOperation, PatchOperation, SetOperation
 
 
 OutputT = TypeVar("OutputT")
@@ -35,6 +38,7 @@ def format_agent_trace(
     result: AgentResultLike[OutputT],
     *,
     round_number: int = 1,
+    include_round_result: bool = True,
 ) -> str:
     """Format one backend agent run without changing its message history."""
     lines = [
@@ -67,9 +71,28 @@ def format_agent_trace(
                 )
             case unknown:
                 lines.append(_details("Message", str(unknown)))
-    lines.append(_details("Round result", _format_agent_output(result.output)))
+    if include_round_result:
+        lines.append(_details("Round result", _format_agent_output(result.output)))
     prefix = "" if round_number == 1 else "\n\n---\n\n"
     return prefix + "\n\n".join(lines)
+
+
+def format_scriber_operations(operations: Sequence[PatchOperation]) -> str:
+    if not operations:
+        return "No state changes."
+    lines: list[str] = []
+    for operation in operations:
+        match operation:
+            case SetOperation(path=path, value=value, op=op) | MergeOperation(
+                path=path, value=value, op=op
+            ):
+                value_json = json.dumps(value, ensure_ascii=False, indent=2)
+                lines.append(f"- `{op}` `{path}`\n\n```json\n{value_json}\n```")
+            case DeleteOperation(path=path, op=op):
+                lines.append(f"- `{op}` `{path}`")
+            case unreachable:
+                assert_never(unreachable)
+    return "\n\n".join(lines)
 
 
 def _details(summary: str, content: str) -> str:

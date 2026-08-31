@@ -45,12 +45,8 @@ class CurrentUserInput:
 
 @dataclass(frozen=True, slots=True)
 class BackendProjectionContext:
-    mods: tuple[str, ...]
+    mods: list[JsonObject]
     state: JsonObject
-
-    def __post_init__(self) -> None:
-        if any(not mod.strip() for mod in self.mods):
-            raise ContextContractError("backend context mods must be non-empty")
 
 
 @dataclass(frozen=True, slots=True)

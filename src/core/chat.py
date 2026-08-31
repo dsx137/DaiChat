@@ -22,12 +22,13 @@ from pydantic_ai.messages import (
 )
 
 from src.core.backend_context import BackendContext
-from src.core.agent_trace import format_agent_trace
+from src.core.agent_trace import format_agent_trace, format_scriber_operations
 from src.core.context import parse_preset
 from src.core.messages import Attachment, Message, Role
-from src.core.turns import ModReference, TurnId, UserTurn
-
+from src.core.turns import TurnId, UserTurn
 if TYPE_CHECKING:
+    from src.core.turns import ModReference
+    from src.infrastructure.mods import ModCatalog
     from src.infrastructure.runtime import TurnRuntime
 
 
@@ -66,6 +67,7 @@ class MutationResult:
     changed: bool
     warning: str | None = None
     compacted_turn_ids: tuple[TurnId, ...] = ()
+    success_detail: str | None = None
 
 
 class ProviderError(Exception):
@@ -95,6 +97,7 @@ class ChatSession:
         streaming: bool,
         *,
         runtime: TurnRuntime | None = None,
+        catalog: ModCatalog | None = None,
     ) -> None:
         from src.core.turns import Conversation
 
@@ -108,7 +111,9 @@ class ChatSession:
         self._task: _CancellableTask | None = None
         self._lifecycle_lock = anyio.Lock()
         self.conversation = Conversation()
-        self._backend_context = BackendContext()
+        self._backend_context = (
+            BackendContext() if catalog is None else BackendContext(catalog=catalog)
+        )
         self._runtime = runtime
         self._closed = False
 
@@ -148,18 +153,12 @@ class ChatSession:
     def runtime(self) -> TurnRuntime | None:
         return self._runtime
 
-    def _restore_backend_mods(
-        self, references: tuple[ModReference, ...] | None
-    ) -> tuple[str, ...]:
-        runtime = self._runtime
-        catalog = runtime.backend_catalog if runtime is not None else None
-        if catalog is None:
-            return ()
-        catalog.restore(references)
-        return catalog.loaded_mods
-
     async def reconfigure(
-        self, runtime: TurnRuntime | None, streaming: bool, preset: str
+        self,
+        runtime: TurnRuntime | None,
+        catalog: ModCatalog,
+        streaming: bool,
+        preset: str,
     ) -> None:
         self.cancel()
         async with self._lifecycle_lock:
@@ -172,8 +171,7 @@ class ChatSession:
             if previous is not None:
                 await previous.aclose()
             self._runtime = runtime
-            self._backend_context.reset()
-            self._backend_context.set_mods(self._restore_backend_mods(None))
+            self._backend_context.reset(catalog)
             self.streaming = streaming
             self.nickname = parsed_preset.nickname
             self.system = parsed_preset.system
@@ -184,7 +182,6 @@ class ChatSession:
         async with self._lifecycle_lock:
             self.conversation.clear()
             self._backend_context.reset()
-            self._backend_context.set_mods(self._restore_backend_mods(None))
 
     async def go_back(self) -> bool:
         async with self._lifecycle_lock:
@@ -216,9 +213,7 @@ class ChatSession:
         else:
             self.conversation.truncate_after(target)
         self._backend_context.reset()
-        self._backend_context.set_mods(
-            self._restore_backend_mods(self.conversation.current_mods())
-        )
+        self._backend_context.restore_catalog(self.conversation.current_mods())
         return True
 
     async def replace_reply(self, content: str) -> MutationResult:
@@ -239,12 +234,10 @@ class ChatSession:
         if user_turn is None:
             return MutationResult(False)
         self._backend_context.reset()
-        self._backend_context.set_mods(
-            self._restore_backend_mods(self.conversation.current_mods())
-        )
+        self._backend_context.restore_catalog(self.conversation.current_mods())
         self.conversation.replace_assistant(turn_id, content)
-        warning, _ = await self._scribe_full_turn(turn_id, content)
-        return MutationResult(True, warning)
+        warning, success_detail = await self._scribe_full_turn(turn_id, content)
+        return MutationResult(True, warning, success_detail=success_detail)
 
     async def compact(self, retention: int) -> MutationResult:
         async with self._lifecycle_lock:
@@ -340,9 +333,7 @@ class ChatSession:
         self.conversation.snapshots = retained_snapshots
         self.conversation.state = deepcopy(boundary_state)
         self._backend_context.sync(self.conversation)
-        self._backend_context.set_mods(
-            self._restore_backend_mods(self.conversation.current_mods())
-        )
+        self._backend_context.restore_catalog(self.conversation.current_mods())
         return MutationResult(True, compacted_turn_ids=compacted_turn_ids)
 
     def replacement_user_turn(self, turn_id: TurnId) -> UserTurn | None:
@@ -418,8 +409,8 @@ class ChatSession:
         if runtime is None:
             raise ProviderError(UNCONFIGURED_RUNTIME_ERROR)
         stages = runtime.stage_agents
-        catalog = runtime.backend_catalog
-        catalog_snapshot = catalog.loaded_references if catalog is not None else ()
+        catalog = self._backend_context.catalog
+        catalog_snapshot = catalog.loaded_references
 
         from src.core.context import (
             BackendProjectionContext,
@@ -447,22 +438,17 @@ class ChatSession:
             if continuation_user is None:
                 raise ProviderError("Conversation cannot continue without an assistant turn")
         snapshot = snapshot_transaction(self.conversation)
-        backend_context_snapshot = deepcopy(self._backend_context)
-        backend_context = deepcopy(self._backend_context)
         projection_conversation = self.conversation
         if replacement_turn_id is not None:
-            self._backend_context.reset()
             projection_conversation = Conversation()
             restore_transaction(projection_conversation, snapshot)
             projection_conversation.truncate_from(replacement_turn_id)
         elif continuation_turn_id is not None:
-            self._backend_context.reset()
             projection_conversation = Conversation()
             restore_transaction(projection_conversation, snapshot)
             projection_conversation.truncate_after(continuation_turn_id)
-        backend_context.set_mods(
-            self._restore_backend_mods(projection_conversation.current_mods())
-        )
+        self._backend_context.restore_catalog(projection_conversation.current_mods())
+        backend_context = self._backend_context
         reply = ""
         prose_committed = False
         if task := current_task():
@@ -474,7 +460,6 @@ class ChatSession:
                 )
                 if (
                     runtime.backend_agents_enabled
-                    and catalog is not None
                     and stages.assembler is not None
                     and catalog.entries
                 ):
@@ -491,7 +476,6 @@ class ChatSession:
                             usage_limits=stages.assembler_limits,
                         )
                         assembled_output = assembled.output
-                        backend_context.set_mods(catalog.loaded_mods)
                         yield StreamEvent.step_output(
                             format_agent_trace(
                                 "Assembler",
@@ -510,7 +494,7 @@ class ChatSession:
                         current_user=CurrentUserInput(prompt, tuple(attachments)),
                         frontend_mod_expansion=runtime.frontend_mod_expansion,
                         backend_context=BackendProjectionContext(
-                            backend_context.mods,
+                            backend_context.catalog.to_tree(),
                             backend_context.state,
                         ),
                         timestamp=datetime.now(),
@@ -538,7 +522,6 @@ class ChatSession:
                 turn_id = self._commit_reply(
                     prompt, attachments, reply, continuation_turn_id, replacement_turn_id
                 )
-                self._backend_context = backend_context
                 self._backend_context.sync(
                     self.conversation,
                     current_reply=self.conversation.raw_history[-1].content,
@@ -546,7 +529,7 @@ class ChatSession:
                 prose_committed = True
                 self.conversation.record_snapshot(
                     turn_id,
-                    catalog.loaded_references if catalog is not None else (),
+                    catalog.loaded_references,
                 )
                 if continuation_user is not None and runtime.backend_agents_enabled:
                     yield StreamEvent.step_start("Scriber")
@@ -576,8 +559,17 @@ class ChatSession:
                         )
                         self.conversation.record_snapshot(turn_id)
                         yield StreamEvent.step_output(
-                            format_agent_trace(
-                                "Scriber", scriber_input, scribed, round_number=1
+                            "\n\n".join(
+                                (
+                                    format_scriber_operations(scribed.output.operations),
+                                    format_agent_trace(
+                                        "Scriber",
+                                        scriber_input,
+                                        scribed,
+                                        round_number=1,
+                                        include_round_result=False,
+                                    ),
+                                )
                             )
                         )
                     except (GeneratorExit, anyio.get_cancelled_exc_class()):
@@ -589,9 +581,7 @@ class ChatSession:
             except (GeneratorExit, anyio.get_cancelled_exc_class()):
                 if replacement_turn_id is not None:
                     restore_transaction(self.conversation, snapshot)
-                    self._backend_context = backend_context_snapshot
-                    if catalog is not None:
-                        catalog.restore(catalog_snapshot)
+                    self._restore_backend_context(catalog_snapshot)
                 elif reply and not prose_committed and continuation_turn_id is None:
                     turn_id = self._commit_reply(
                         prompt,
@@ -599,27 +589,22 @@ class ChatSession:
                         reply + INTERRUPTED,
                         continuation_turn_id,
                     )
-                    self._backend_context = backend_context
                     self._backend_context.sync(
                         self.conversation,
                         current_reply=reply + INTERRUPTED,
                     )
                     self.conversation.record_snapshot(
                         turn_id,
-                        catalog.loaded_references if catalog is not None else (),
+                        catalog.loaded_references,
                     )
                 elif not prose_committed:
                     restore_transaction(self.conversation, snapshot)
-                    self._backend_context = backend_context_snapshot
-                    if catalog is not None:
-                        catalog.restore(catalog_snapshot)
+                    self._restore_backend_context(catalog_snapshot)
                 raise
             except Exception as error:
                 if not prose_committed:
                     restore_transaction(self.conversation, snapshot)
-                    self._backend_context = backend_context_snapshot
-                    if catalog is not None:
-                        catalog.restore(catalog_snapshot)
+                    self._restore_backend_context(catalog_snapshot)
                 raise ProviderError(error_message(error)) from error
             finally:
                 if self._task is task:
@@ -658,7 +643,6 @@ class ChatSession:
             self.conversation.record_snapshot(turn_id)
             return "State update failed; the reply was kept.", None
         stages = runtime.stage_agents
-        catalog = runtime.backend_catalog
         if not runtime.backend_agents_enabled or stages.scriber is None:
             self._backend_context.sync(self.conversation, current_reply=assistant_content)
             self.conversation.record_snapshot(turn_id)
@@ -687,7 +671,28 @@ class ChatSession:
         self.conversation.state = updated_state
         self._backend_context.sync(self.conversation, current_reply=assistant_content)
         self.conversation.record_snapshot(turn_id)
-        return None, format_agent_trace("Scriber", scriber_input, scribed)
+        return None, "\n\n".join(
+            (
+                format_scriber_operations(scribed.output.operations),
+                format_agent_trace(
+                    "Scriber", scriber_input, scribed, include_round_result=False
+                ),
+            )
+        )
+
+    def _restore_backend_context(
+        self, catalog_references: tuple[ModReference, ...]
+    ) -> None:
+        from src.core.turns import AssistantTurn, UserTurn
+
+        latest = self.conversation.raw_history[-1] if self.conversation.raw_history else None
+        match latest:
+            case AssistantTurn(content=content):
+                current_reply = content
+            case UserTurn() | None:
+                current_reply = ""
+        self._backend_context.sync(self.conversation, current_reply=current_reply)
+        self._backend_context.restore_catalog(catalog_references)
 
     def _projection_preset(self) -> str:
         sections: list[str] = []
@@ -712,7 +717,7 @@ def _assembler_input(context: BackendContext) -> str:
     return json.dumps(
         {
             "conversation_history": context.conversation_history,
-            "mods": context.mods,
+            "mods": context.catalog.to_tree(),
             "state": context.state,
         },
         ensure_ascii=False,
@@ -726,7 +731,7 @@ def _scriber_input(context: BackendContext) -> str:
         {
             "conversation_history": context.conversation_history,
             "current_reply": context.current_reply,
-            "mods": context.mods,
+            "mods": context.catalog.to_tree(),
             "state": context.state,
         },
         ensure_ascii=False,

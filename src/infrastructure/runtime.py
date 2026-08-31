@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # noqa: SIZE_OK - concrete model, agent, resource, and cleanup ownership is one boundary
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -10,9 +10,10 @@ from threading import Thread
 from typing import Annotated, TypeVar
 
 import anyio
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.models import Model
+from pydantic_ai.models import DEFAULT_HTTP_TIMEOUT, Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -31,8 +32,8 @@ from src.infrastructure.config import (
     SessionSettings,
 )
 from src.infrastructure.mods import (
-    BackendCatalog,
     ModAccessError,
+    ModCatalog,
     build_backend_catalog,
     discover_frontend_mods,
     expand_frontend_mods,
@@ -41,13 +42,17 @@ from src.infrastructure.mods import (
 CleanupArgument = TypeVar("CleanupArgument")
 _ASSEMBLER_INSTRUCTIONS = (
     "Act as the information loader for the current turn. "
-    "The mods field contains the backend Mod parts currently exposed to every agent. "
+    "The mods field is the current backend Mod tree, where every node has name, status, desc, info, and details. "
+    "Loaded nodes have status loaded, real info or NONE, and only direct children in details; loaded leaves have empty details. "
+    "Unloaded nodes have status unloaded, UNLOADED info and details, and disclose no descendants. "
+    "Discover relevant paths parent first: load a visible child, inspect the refreshed tree, then load its visible child; never request a hidden descendant. "
+    "Pass tool paths as JSON arrays of literal node names: [] selects a root; names are case-insensitive, including names containing / or looking numeric. Never use slash-delimited strings or numeric indexes. "
     "Use load_backend_mod to load paths containing concrete, context-relevant settings for people, "
     "locations, organizations, items, abilities, relationships, properties, constraints, conditions, "
     "changes, exact names, values, rules, and distinctions. "
-    "Use drop_backend_mod to unload parts that are no longer relevant. "
+    "Root Mods cannot be unloaded. Use drop_backend_mod conservatively for non-root parts only when their content is confirmed no longer needed; dropping a part also unloads its descendants. "
     "Do not invent information and do not load unrelated material. "
-    "Set done=true when the loaded set best represents the information needed for the current turn."
+    "Set done=true only when the loaded tree has the information needed for the current turn; otherwise continue discovery."
 )
 _SCRIBER_INSTRUCTIONS = (
     "Record the plot state comprehensively with precise, granular JSON Patch operations. "
@@ -73,7 +78,7 @@ class ScriberPatchList(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class StageAgents:
-    assembler: Agent[BackendCatalog, AssemblerContext] | None
+    assembler: Agent[ModCatalog, AssemblerContext] | None
     chatter: Agent[None, str]
     scriber: Agent[None, ScriberPatchList] | None
     compactor: Agent[None, str] | None
@@ -86,7 +91,6 @@ class StageAgents:
 @dataclass(slots=True)
 class TurnRuntime:
     stage_agents: StageAgents
-    backend_catalog: BackendCatalog | None
     backend_agents_enabled: bool = True
     frontend_mod_expansion: str = ""
     _close_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False, repr=False)
@@ -111,6 +115,61 @@ class ModelConfigurationError(Exception):
         return f"Unsupported model channel: {self.channel}"
 
 
+class _SseCommentStream(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        buffer = b""
+        async for chunk in self._stream:
+            buffer += chunk
+            while (newline := buffer.find(b"\n")) >= 0:
+                line, buffer = buffer[: newline + 1], buffer[newline + 1 :]
+                if not line.startswith(b":"):
+                    yield line
+        if buffer and not buffer.startswith(b":"):
+            yield buffer
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _SseCommentTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self._transport = httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._transport.handle_async_request(request)
+        content_type = response.headers.get("content-type", "")
+        if content_type.split(";", maxsplit=1)[0].casefold() != "text/event-stream":
+            return response
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            stream=_SseCommentStream(response.stream),
+            request=request,
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
+def _google_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(DEFAULT_HTTP_TIMEOUT, connect=5),
+        transport=_SseCommentTransport(),
+    )
+
+
+class _KeepaliveGoogleProvider(GoogleProvider):
+    def __init__(self, *, api_key: str, base_url: str | None) -> None:
+        http_client = _google_http_client()
+        super().__init__(api_key=api_key, base_url=base_url, http_client=http_client)
+        self._own_http_client = http_client
+        self._http_client_factory = _google_http_client
+
+
 def model_for(platform: PlatformConfig, model_name: str) -> Model:
     match platform.channel.casefold():
         case "openai":
@@ -123,8 +182,9 @@ def model_for(platform: PlatformConfig, model_name: str) -> Model:
         case "gemini":
             return GoogleModel(
                 model_name,
-                provider=GoogleProvider(
-                    api_key=platform.api_key, base_url=platform.base_url or None
+                provider=_KeepaliveGoogleProvider(
+                    api_key=platform.api_key,
+                    base_url=platform.base_url or None,
                 ),
             )
         case "claude":
@@ -138,20 +198,8 @@ def model_for(platform: PlatformConfig, model_name: str) -> Model:
             raise ModelConfigurationError(channel)
 
 
-def _catalog_instructions(context: RunContext[BackendCatalog]) -> str:
-    entries = context.deps.catalog_index()
-    loaded = "\n\n".join(context.deps.loaded_mods) or "(none)"
-    return (
-        f"Available backend Mod roots:\n{entries}\n\n"
-        f"Currently loaded Mod parts:\n{loaded}\n\n"
-        "A loaded part includes its own info and summaries of its immediate children. "
-        "Load a child by root name and path, for example path='Child' or path='Parent/Child'. "
-        "Numeric child indexes are also accepted. Only loaded parts are exposed to the agents."
-    )
-
-
 def load_backend_mod(
-    context: RunContext[BackendCatalog], backend_id: str, path: str = ""
+    context: RunContext[ModCatalog], backend_id: str, path: tuple[str, ...] = ()
 ) -> str:
     """Load one backend Mod part so it is exposed to all agents."""
     try:
@@ -161,7 +209,7 @@ def load_backend_mod(
 
 
 def drop_backend_mod(
-    context: RunContext[BackendCatalog], backend_id: str, path: str = ""
+    context: RunContext[ModCatalog], backend_id: str, path: tuple[str, ...] = ()
 ) -> str:
     """Drop one loaded backend Mod part so it is no longer exposed to agents."""
     try:
@@ -203,9 +251,9 @@ def build_stage_agents(
             assembler=(
                 Agent(
                     backend_model,
-                    deps_type=BackendCatalog,
+                    deps_type=ModCatalog,
                     output_type=AssemblerContext,
-                    instructions=(backend_preset, _ASSEMBLER_INSTRUCTIONS, _catalog_instructions),
+                    instructions=(backend_preset, _ASSEMBLER_INSTRUCTIONS),
                     model_settings=compactor_settings,
                     tools=(load_backend_mod, drop_backend_mod),
                     toolsets=(),
@@ -258,14 +306,17 @@ def build_stage_agents(
         raise
 
 
-def build_runtime(config: AppConfig, settings: SessionSettings) -> TurnRuntime | None:
+def build_runtime(
+    config: AppConfig, settings: SessionSettings
+) -> tuple[TurnRuntime | None, ModCatalog]:
+    empty_catalog = ModCatalog((), {})
     frontend_platform = config.platforms.get(settings.frontend.platform)
     if frontend_platform is None or not frontend_platform.api_key.strip():
-        return None
+        return None, empty_catalog
     if settings.backend_agents_enabled:
         backend_platform = config.platforms.get(settings.backend.platform)
         if backend_platform is None or not backend_platform.api_key.strip():
-            return None
+            return None, empty_catalog
     else:
         backend_platform = None
 
@@ -292,16 +343,20 @@ def build_runtime(config: AppConfig, settings: SessionSettings) -> TurnRuntime |
                 BACKEND_MODS_PATH, settings.backend.mods, placeholder_values
             )
             if settings.backend_agents_enabled
-            else None
+            else empty_catalog
         )
         frontend_mods = discover_frontend_mods(
             FRONTEND_MODS_PATH, placeholder_values
         )
-        return TurnRuntime(
-            stage_agents=stages,
-            backend_catalog=catalog,
-            backend_agents_enabled=settings.backend_agents_enabled,
-            frontend_mod_expansion=expand_frontend_mods(frontend_mods, settings.frontend.mods),
+        return (
+            TurnRuntime(
+                stage_agents=stages,
+                backend_agents_enabled=settings.backend_agents_enabled,
+                frontend_mod_expansion=expand_frontend_mods(
+                    frontend_mods, settings.frontend.mods
+                ),
+            ),
+            catalog,
         )
     except Exception:  # noqa: BLE001 - construction rollback must close any allocated provider
         if stages is not None:

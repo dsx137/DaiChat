@@ -3,7 +3,7 @@ from __future__ import annotations
 from asyncio import current_task
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, assert_never
+from typing import Literal, Protocol, assert_never, runtime_checkable
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import anyio
@@ -45,6 +45,15 @@ class _ProviderSession(Protocol):
         replacement_turn_id: TurnId | None = None,
         continuation_turn_id: TurnId | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
+
+
+@runtime_checkable
+class _ClosableEventStream(Protocol):
+    def __aiter__(self) -> AsyncIterator[StreamEvent]: ...
+
+    async def __anext__(self) -> StreamEvent: ...
+
+    async def aclose(self) -> None: ...
 
 
 class _CancellableTask(Protocol):
@@ -136,16 +145,22 @@ class GenerationJob:
         try:
             session = self._session
             assert session is not None
-            async for event in session.events(
+            stream = session.events(
                 request.prompt,
                 list(request.attachments),
                 request.continuing,
                 replacement_turn_id=request.replacement_turn_id,
                 continuation_turn_id=request.continuation_turn_id,
-            ):
-                async with self._condition:
-                    self._events.append(event)
-                    self._condition.notify_all()
+            )
+            if not isinstance(stream, _ClosableEventStream):
+                raise TypeError("Provider event stream must support explicit closure")
+            try:
+                async for event in stream:
+                    async with self._condition:
+                        self._events.append(event)
+                        self._condition.notify_all()
+            finally:
+                await stream.aclose()
         except ProviderError as error:
             await self._finish(
                 GenerationResult("failed", ProviderError(error_message(error)))
