@@ -21,6 +21,8 @@ class GenerationRun:
     continuing: bool
     replacement_turn_id: TurnId | None = None
     continuation_turn_id: TurnId | None = None
+    staged_turn_id: TurnId | None = None
+    original_reply_content: str | None = None
 
 
 def reconcile(session: ChatSession) -> GenerationResult | None:
@@ -40,6 +42,50 @@ def reconcile(session: ChatSession) -> GenerationResult | None:
     return job.result
 
 
+async def reconcile_blocks(session: ChatSession) -> GenerationResult | None:
+    job = generation_jobs.get(session)
+    session_id = cl.user_session.get("session_id")
+    terminal_session_id = session_id if isinstance(session_id, str) else None
+    if job is None:
+        result = (
+            generation_jobs.terminal(terminal_session_id)
+            if terminal_session_id is not None
+            else None
+        )
+        cl.user_session.set("generation_active", False)
+    else:
+        result = job.result
+        cl.user_session.set("generation_active", job.running)
+    cl.user_session.set("generation_result", result)
+    if result is None:
+        return None
+    message_blocks = cl.user_session.get("message_blocks")
+    if not isinstance(message_blocks, list):
+        return result
+    messages = session.conversation.messages()
+    await ui.truncate_blocks(message_blocks, len(messages))
+    for index, block in enumerate(message_blocks):
+        message = messages[index]
+        if block.message.content != message.content:
+            block.message.content = message.content
+            await block.message.update()
+        if message.role is Role.ASSISTANT:
+            await ui.set_reply_actions(block)
+    while len(message_blocks) < len(messages):
+        message = messages[len(message_blocks)]
+        if message.role is not Role.ASSISTANT:
+            break
+        block = ui.MessageBlock(cl.Message(content=message.content), sent=False)
+        await block.message.send()
+        block.sent = True
+        message_blocks.append(block)
+        await ui.set_reply_actions(block)
+    cl.user_session.set("message_blocks", message_blocks)
+    if job is None and terminal_session_id is not None:
+        generation_jobs.take_terminal(terminal_session_id)
+    return result
+
+
 async def run(
     intent: GenerationIntent,
     source: cl.Message | None = None,
@@ -50,7 +96,7 @@ async def run(
     if not isinstance(session, ChatSession):
         await ui.toast("会话未初始化，请重新打开聊天。", "error")
         return
-    reconcile(session)
+    await reconcile_blocks(session)
     if not generation_jobs.reserve(session):
         await ui.toast("当前回复仍在生成，请稍后再试。", "warning")
         return
@@ -69,8 +115,9 @@ async def run(
             generation.prompt,
             tuple(generation.attachments),
             generation.continuing,
-            generation.replacement_turn_id,
+            None,
             generation.continuation_turn_id,
+            generation.staged_turn_id,
         )
         session_id = cl.user_session.get("session_id")
         job = generation_jobs.start(
@@ -87,6 +134,7 @@ async def run(
     provider_error: ProviderError | None = None
     succeeded = False
     cancelled = False
+    previous_steps = len(generation.reply.steps)
     try:
         await ui.render_events(job.subscribe(), generation.reply)
         result = job.result
@@ -106,37 +154,57 @@ async def run(
                     assert_never(unreachable)
     except ProviderError as error:
         provider_error = error
-        await cl.Message(
-            content=f"模型请求失败：{error}",
-            type="system_message",
-        ).send()
         await ui.toast(f"模型请求失败：{error}", "error")
     finally:
         messages = session.conversation.messages()
         failed = provider_error is not None or (
             not succeeded and not cancelled and not generation.reply.sent
         )
-        if cancelled:
-            if (
-                not generation.continuing
-                and generation.reply.sent
-                and generation.reply not in message_blocks
-            ):
-                message_blocks.append(generation.reply)
-        elif failed:
+        assistant_turn_id = (
+            generation.continuation_turn_id
+            if generation.continuing
+            else generation.staged_turn_id
+        )
+        assistant_index = next(
+            (
+                index
+                for index, message in enumerate(messages)
+                if message.role is Role.ASSISTANT
+                and message.metadata.get("turn_id") == assistant_turn_id
+            ),
+            None,
+        )
+        cancelled_without_reply = assistant_index is None or (
+            generation.continuing
+            and generation.original_reply_content is not None
+            and messages[assistant_index].content == generation.original_reply_content
+        )
+        if cancelled and cancelled_without_reply:
+            for step in reversed(generation.reply.steps[previous_steps:]):
+                await step.remove()
+            del generation.reply.steps[previous_steps:]
+        if assistant_index is None:
             if generation.reply in message_blocks:
                 message_blocks.remove(generation.reply)
                 await generation.reply.remove()
             elif generation.reply.sent:
                 await generation.reply.remove()
-            if provider_error is None:
-                await ui.toast("模型请求失败：Empty response from chat", "error")
-        elif succeeded or generation.reply.sent:
+        else:
             if not generation.continuing and generation.reply not in message_blocks:
                 message_blocks.append(generation.reply)
-            while len(message_blocks) > len(messages):
-                await message_blocks.pop(0).remove()
-            await ui.set_reply_actions(generation.reply)
+            expected_content = messages[assistant_index].content
+            if generation.reply.message.content != expected_content:
+                generation.reply.message.content = expected_content
+            if generation.reply.sent:
+                await generation.reply.message.update()
+            else:
+                await generation.reply.message.send()
+                generation.reply.sent = True
+            if not failed:
+                await ui.set_reply_actions(generation.reply)
+        if failed and provider_error is None:
+            await ui.toast("模型请求失败：Empty response from chat", "error")
+        await ui.truncate_blocks(message_blocks, len(messages))
         cl.user_session.set("message_blocks", message_blocks)
         cl.user_session.set("generation_active", False)
 
@@ -155,22 +223,30 @@ async def _prepare(
                 return None
             edited_source_index = _edited_source_index(source, message_blocks, messages)
             if edited_source_index is not None:
+                staged_turn_id = await session.stage_user_request(
+                    intent.prompt,
+                    intent.attachments,
+                    _turn_id(messages, edited_source_index),
+                )
                 await ui.truncate_blocks(message_blocks, edited_source_index + 1)
                 return GenerationRun(
                     ui.MessageBlock(cl.Message(content=""), sent=False),
                     intent.prompt,
                     list(intent.attachments),
                     False,
-                    _turn_id(messages, edited_source_index),
+                    staged_turn_id=staged_turn_id,
                 )
-            while len(message_blocks) > len(messages):
-                await message_blocks.pop(0).remove()
+            await ui.truncate_blocks(message_blocks, len(messages))
+            staged_turn_id = await session.stage_user_request(
+                intent.prompt, intent.attachments
+            )
             message_blocks.append(ui.MessageBlock(source))
             return GenerationRun(
                 ui.MessageBlock(cl.Message(content=""), sent=False),
                 intent.prompt,
                 list(intent.attachments),
                 False,
+                staged_turn_id=staged_turn_id,
             )
         case "regenerate":
             return await _prepare_regeneration(
@@ -224,13 +300,18 @@ async def _prepare_regeneration(
         await ui.toast("该回复已不在当前对话分支中。", "error")
         return None
     user_message = messages[user_index]
+    staged_turn_id = await session.stage_user_request(
+        user_message.content,
+        user_message.attachments,
+        _turn_id(messages, user_index),
+    )
     await ui.truncate_blocks(message_blocks, user_index + 1)
     return GenerationRun(
         ui.MessageBlock(cl.Message(content=""), sent=False),
-        user_message.content if action_message_id is not None else intent.prompt,
-        list(user_message.attachments if action_message_id is not None else intent.attachments),
+        user_message.content,
+        list(user_message.attachments),
         False,
-        _turn_id(messages, user_index),
+        staged_turn_id=staged_turn_id,
     )
 
 
@@ -254,13 +335,13 @@ async def _prepare_continuation(
     ):
         await ui.toast("找不到要继续生成的回复。", "error")
         return None
-    await ui.truncate_blocks(message_blocks, index + 1)
     return GenerationRun(
         message_blocks[index],
         intent.prompt,
         [],
         True,
         continuation_turn_id=_turn_id(messages, index),
+        original_reply_content=messages[index].content,
     )
 
 

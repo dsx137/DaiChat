@@ -12,7 +12,10 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    field_validator,
 )
+
+from src.core.turns import JsonValue
 
 
 DATA_DIRECTORY: Final = Path("data")
@@ -21,6 +24,33 @@ MODS_PATH: Final = DATA_DIRECTORY / "mods"
 BACKEND_MODS_PATH: Final = MODS_PATH / "backend"
 FRONTEND_MODS_PATH: Final = MODS_PATH / "frontend"
 _WRITE_LOCK: Final = threading.Lock()
+
+
+def normalize_thinking(value: JsonValue) -> str | bool:
+    match value:
+        case None:
+            return False
+        case str():
+            cleaned = value.strip().lower()
+            match cleaned:
+                case "none" | "false" | "":
+                    return False
+                case "true":
+                    return True
+                case _:
+                    return cleaned
+        case bool():
+            return value
+        case _:
+            raise ValueError(f"Invalid thinking value: {value!r}")
+
+
+def format_thinking(value: str | bool | None) -> str:
+    if value is False or value is None:
+        return "None"
+    if value is True:
+        return "True"
+    return str(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,10 +76,15 @@ class StageSettings(BaseModel):
 
     platform: str = ""
     model: str | None = None
-    thinking: bool = False
+    thinking: str | bool = False
     streaming: bool = True
     preset: str = ""
     mods: list[str] = Field(default_factory=list)
+
+    @field_validator("thinking", mode="before")
+    @classmethod
+    def _validate_thinking(cls, value: JsonValue) -> str | bool:
+        return normalize_thinking(value)
 
 
 class SessionSettings(BaseModel):

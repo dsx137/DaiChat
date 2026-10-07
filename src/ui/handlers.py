@@ -39,9 +39,9 @@ async def start_chat() -> None:
     cl.user_session.set("session_id", context.session.id)
     session = cl.user_session.get("session")
     if isinstance(session, ChatSession):
-        generation.reconcile(session)
         if cl.user_session.get("message_blocks") is None:
             cl.user_session.set("message_blocks", [])
+        await generation.reconcile_blocks(session)
     else:
         session = _session_for(config, settings)
         cl.user_session.set("generation_active", False)
@@ -144,9 +144,17 @@ async def _handle_command(message: cl.Message, prompt: str) -> None:
         return
     messages = session.conversation.messages()
     await ui.truncate_blocks(message_blocks, len(messages))
-    if prompt.startswith("/reply") and messages and message_blocks:
-        message_blocks[-1].message.content = messages[-1].content
-        await message_blocks[-1].message.update()
+    if prompt.startswith("/reply") and messages:
+        if len(message_blocks) < len(messages):
+            reply = ui.MessageBlock(cl.Message(content=messages[-1].content), sent=False)
+            reply.message.parent_id = message_blocks[-1].message.id
+            await reply.message.send()
+            reply.sent = True
+            message_blocks.append(reply)
+            await ui.set_reply_actions(reply)
+        elif message_blocks:
+            message_blocks[-1].message.content = messages[-1].content
+            await message_blocks[-1].message.update()
     await message.remove()
     cl.user_session.set("message_blocks", message_blocks)
 
@@ -202,12 +210,14 @@ async def end_chat() -> None:
 
 def _session_for(config: AppConfig, settings: SessionSettings) -> ChatSession:
     runtime, catalog = build_runtime(config, settings)
-    return ChatSession(
+    session = ChatSession(
         settings.nickname or DEFAULT_NICKNAME,
         settings.frontend.streaming,
         runtime=runtime,
         catalog=catalog,
     )
+    session.load_preset(settings.frontend.preset)
+    return session
 
 
 def _settings_draft(

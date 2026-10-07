@@ -28,6 +28,7 @@ class GenerationRequest:
     continuing: bool
     replacement_turn_id: TurnId | None = None
     continuation_turn_id: TurnId | None = None
+    staged_turn_id: TurnId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class _ProviderSession(Protocol):
         continuing: bool = False,
         replacement_turn_id: TurnId | None = None,
         continuation_turn_id: TurnId | None = None,
+        staged_turn_id: TurnId | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
 
 
@@ -145,13 +147,22 @@ class GenerationJob:
         try:
             session = self._session
             assert session is not None
-            stream = session.events(
-                request.prompt,
-                list(request.attachments),
-                request.continuing,
-                replacement_turn_id=request.replacement_turn_id,
-                continuation_turn_id=request.continuation_turn_id,
-            )
+            if request.staged_turn_id is None:
+                stream = session.events(
+                    request.prompt,
+                    list(request.attachments),
+                    request.continuing,
+                    replacement_turn_id=request.replacement_turn_id,
+                    continuation_turn_id=request.continuation_turn_id,
+                )
+            else:
+                stream = session.events(
+                    request.prompt,
+                    list(request.attachments),
+                    request.continuing,
+                    continuation_turn_id=request.continuation_turn_id,
+                    staged_turn_id=request.staged_turn_id,
+                )
             if not isinstance(stream, _ClosableEventStream):
                 raise TypeError("Provider event stream must support explicit closure")
             try:
@@ -204,7 +215,7 @@ class GenerationJobs:
     def reserve(self, session: ChatSession) -> bool:
         if self.active(session):
             return False
-        self._reserved[session] = True
+        self._reserved[session] = False
         return True
 
     def release(self, session: ChatSession) -> None:
@@ -216,10 +227,15 @@ class GenerationJobs:
     def take_terminal(self, session_id: str) -> GenerationResult | None:
         return self._terminal.pop(session_id, None)
 
+    def terminal(self, session_id: str) -> GenerationResult | None:
+        return self._terminal.get(session_id)
+
     def cancel(self, session: ChatSession) -> None:
         job = self._jobs.get(session)
         if job is not None:
             job.cancel()
+        elif session in self._reserved:
+            self._reserved[session] = True
 
     def clear(self, session_id: str, session: ChatSession | None = None) -> None:
         self._terminal.pop(session_id, None)
@@ -246,12 +262,15 @@ class GenerationJobs:
         current = self._jobs.get(session)
         if current is not None and (current.running or session in self._reserved):
             return None
-        self._reserved[session] = True
+        cancel_requested = self._reserved.get(session, False)
+        self._reserved[session] = cancel_requested
         job = GenerationJob(session, request)
         self._jobs[session] = job
         session_ref = ref(session)
         job.on_closed(lambda: self._release(session_ref, session_id, job))
         session._task = job
+        if cancel_requested:
+            job.cancel()
         job.start()
         return job
 

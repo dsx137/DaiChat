@@ -16,7 +16,7 @@ from pydantic_ai.usage import UsageLimits
 
 from src.core.chat import Attachment, ChatSession, ProviderError, StreamEvent
 from src.core.commands import GenerationIntent
-from src.core.turns import Conversation, TurnId
+from src.core.turns import Conversation, TurnId, UserTurn
 from src.infrastructure.runtime import StageAgents, TurnRuntime
 from src.ui import chat as ui
 from src.ui import generation
@@ -35,6 +35,7 @@ class FakeMessage:
         self.type = kwargs.get("type", "")
         self.actions = []
         self.remove = AsyncMock()
+        self.update = AsyncMock()
         self.send = AsyncMock(side_effect=lambda: sent_messages.append(self))
 
 
@@ -60,6 +61,494 @@ class UnexpectedProducerError(Exception):
 
 
 class GenerationContractTests(unittest.TestCase):
+    def test_cancelled_reservation_never_starts_provider(self) -> None:
+        entered = False
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                nonlocal entered
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                entered = True
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            jobs = GenerationJobs()
+            self.assertTrue(jobs.reserve(session))
+            jobs.cancel(session)
+            job = jobs.start(session, GenerationRequest("prompt", (), False))
+            assert job is not None
+
+            result = await job.wait()
+
+            self.assertEqual(result.status, "cancelled")
+            self.assertFalse(entered)
+
+        anyio.run(exercise)
+
+    def test_older_continuation_preparation_keeps_suffix_until_commit(self) -> None:
+        async def exercise() -> None:
+            session = ChatSession("Tester", streaming=False)
+            first = session.conversation.append_user("first")
+            session.conversation.append_assistant(first, "first reply")
+            second = session.conversation.append_user("second")
+            session.conversation.append_assistant(second, "second reply")
+            blocks = [
+                ui.MessageBlock(FakeMessage("first-user")),
+                ui.MessageBlock(FakeMessage("first-reply")),
+                ui.MessageBlock(FakeMessage("second-user")),
+                ui.MessageBlock(FakeMessage("second-reply")),
+            ]
+
+            prepared = await generation._prepare(
+                GenerationIntent("continue", "continue"),
+                session,
+                blocks,
+                None,
+                "first-reply",
+            )
+
+            assert prepared is not None
+            self.assertEqual(prepared.continuation_turn_id, first)
+            self.assertEqual(len(blocks), 4)
+
+        anyio.run(exercise)
+
+    def test_cancelled_run_removes_transient_steps_without_assistant(self) -> None:
+        class TransientStep:
+            def __init__(self) -> None:
+                self.remove = AsyncMock()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+                staged_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del (
+                    prompt,
+                    attachments,
+                    continuing,
+                    replacement_turn_id,
+                    continuation_turn_id,
+                    staged_turn_id,
+                )
+                await anyio.sleep_forever()
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            source = FakeMessage("source", content="hello")
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "message_blocks": [],
+            }
+            jobs = GenerationJobs()
+            step = TransientStep()
+
+            async def render(
+                events: AsyncIterator[StreamEvent], block: ui.MessageBlock
+            ) -> None:
+                block.steps.append(step)
+                job = jobs.get(session)
+                assert job is not None
+                job.cancel()
+                async for _ in events:
+                    pass
+
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(generation.cl, "Message", FakeMessage),
+                patch.object(ui, "render_events", render),
+                patch.object(ui, "toast", AsyncMock()),
+            ):
+                await generation.run(GenerationIntent("send", "hello"), source)
+
+            step.remove.assert_awaited_once_with()
+
+        anyio.run(exercise)
+
+    def test_cancelled_continuation_without_text_removes_transient_steps(self) -> None:
+        class TransientStep:
+            def __init__(self) -> None:
+                self.remove = AsyncMock()
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
+                await anyio.sleep_forever()
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            turn_id = session.conversation.append_user("hello")
+            session.conversation.append_assistant(turn_id, "reply")
+            user_block = ui.MessageBlock(FakeMessage("user", content="hello"))
+            reply_block = ui.MessageBlock(FakeMessage("reply", content="reply"))
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "message_blocks": [user_block, reply_block],
+            }
+            jobs = GenerationJobs()
+            step = TransientStep()
+            prepared = generation.GenerationRun(
+                reply_block,
+                "continue",
+                [],
+                True,
+                continuation_turn_id=turn_id,
+                original_reply_content="reply",
+            )
+
+            async def render(
+                events: AsyncIterator[StreamEvent], block: ui.MessageBlock
+            ) -> None:
+                block.steps.append(step)
+                job = jobs.get(session)
+                assert job is not None
+                job.cancel()
+                async for _ in events:
+                    pass
+
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(
+                    generation, "_prepare", AsyncMock(return_value=prepared)
+                ),
+                patch.object(ui, "render_events", render),
+                patch.object(ui, "toast", AsyncMock()),
+            ):
+                await generation.run(GenerationIntent("continue", "continue"))
+
+            step.remove.assert_awaited_once_with()
+            self.assertEqual(reply_block.steps, [])
+
+        anyio.run(exercise)
+
+    def test_reconcile_materializes_missing_terminal_assistant(self) -> None:
+        async def exercise() -> None:
+            sent_messages.clear()
+            session = ChatSession("Tester", streaming=False)
+            turn_id = session.conversation.append_user("hello")
+            session.conversation.append_assistant(turn_id, "partial")
+            user_block = ui.MessageBlock(FakeMessage("user", content="hello"))
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "session_id": "reconnect",
+                "message_blocks": [user_block],
+            }
+            jobs = GenerationJobs()
+            jobs._terminal["reconnect"] = GenerationResult("cancelled")
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(generation.cl, "Message", FakeMessage),
+                patch.object(ui, "set_reply_actions", AsyncMock()) as set_actions,
+            ):
+                result = await generation.reconcile_blocks(session)
+
+            self.assertEqual(result, GenerationResult("cancelled"))
+            blocks = values["message_blocks"]
+            assert isinstance(blocks, list)
+            self.assertEqual(len(blocks), 2)
+            self.assertEqual(blocks[-1].message.content, "partial")
+            self.assertTrue(blocks[-1].sent)
+            set_actions.assert_awaited_once_with(blocks[-1])
+
+        anyio.run(exercise)
+
+    def test_reconcile_updates_continuation_and_removes_stale_suffix(self) -> None:
+        async def exercise() -> None:
+            session = ChatSession("Tester", streaming=False)
+            turn_id = session.conversation.append_user("first")
+            session.conversation.append_assistant(turn_id, "first reply continued")
+            first_user = ui.MessageBlock(FakeMessage("first-user", content="first"))
+            first_reply = ui.MessageBlock(
+                FakeMessage("first-reply", content="first reply")
+            )
+            stale_user = ui.MessageBlock(FakeMessage("stale-user", content="second"))
+            stale_reply = ui.MessageBlock(
+                FakeMessage("stale-reply", content="second reply")
+            )
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "session_id": "continuation-reconnect",
+                "message_blocks": [
+                    first_user,
+                    first_reply,
+                    stale_user,
+                    stale_reply,
+                ],
+            }
+            jobs = GenerationJobs()
+            jobs._terminal["continuation-reconnect"] = GenerationResult("succeeded")
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(ui, "set_reply_actions", AsyncMock()),
+            ):
+                result = await generation.reconcile_blocks(session)
+
+            self.assertEqual(result, GenerationResult("succeeded"))
+            self.assertEqual(values["message_blocks"], [first_user, first_reply])
+            self.assertEqual(first_reply.message.content, "first reply continued")
+            first_reply.message.update.assert_awaited_once_with()
+            stale_user.message.remove.assert_awaited_once_with()
+            stale_reply.message.remove.assert_awaited_once_with()
+            self.assertIsNone(jobs.terminal("continuation-reconnect"))
+
+        anyio.run(exercise)
+    def test_edit_replaces_user_only_attempt_before_generation(self) -> None:
+        async def exercise() -> None:
+            session = ChatSession("Tester", streaming=False)
+            original_turn_id = session.conversation.append_user("original")
+            source = FakeMessage("user", content="edited")
+            message_blocks = [ui.MessageBlock(source)]
+            with patch.object(generation.cl, "Message", FakeMessage):
+                prepared = await generation._prepare(
+                    GenerationIntent("send", "edited"),
+                    session,
+                    message_blocks,
+                    source,
+                    None,
+                )
+
+            assert prepared is not None
+            self.assertNotEqual(prepared.staged_turn_id, original_turn_id)
+            self.assertEqual(
+                session.conversation.raw_history,
+                (UserTurn(prepared.staged_turn_id, "edited"),),
+            )
+            self.assertEqual(message_blocks, [ui.MessageBlock(source)])
+
+        anyio.run(exercise)
+
+    def test_regenerate_retries_latest_user_only_attempt(self) -> None:
+        async def exercise() -> None:
+            session = ChatSession("Tester", streaming=False)
+            first = session.conversation.append_user("first")
+            session.conversation.append_assistant(first, "reply")
+            failed = session.conversation.append_user("failed prompt")
+            message_blocks = [
+                ui.MessageBlock(FakeMessage("first-user")),
+                ui.MessageBlock(FakeMessage("first-reply")),
+                ui.MessageBlock(FakeMessage("failed-user")),
+            ]
+            with patch.object(generation.cl, "Message", FakeMessage):
+                prepared = await generation._prepare(
+                    GenerationIntent("regenerate"),
+                    session,
+                    message_blocks,
+                    None,
+                    None,
+                )
+
+            assert prepared is not None
+            self.assertNotEqual(prepared.staged_turn_id, failed)
+            self.assertEqual(prepared.prompt, "failed prompt")
+            self.assertEqual(
+                session.conversation.raw_history[-1],
+                UserTurn(prepared.staged_turn_id, "failed prompt"),
+            )
+            self.assertEqual(len(message_blocks), 3)
+
+        anyio.run(exercise)
+
+    def test_continue_rejects_user_only_tail_without_mutating_blocks(self) -> None:
+        async def exercise() -> None:
+            session = ChatSession("Tester", streaming=False)
+            session.conversation.append_user("failed prompt")
+            message_blocks = [ui.MessageBlock(FakeMessage("failed-user"))]
+            with patch.object(ui, "toast", AsyncMock()) as toast:
+                prepared = await generation._prepare(
+                    GenerationIntent("continue", "continue"),
+                    session,
+                    message_blocks,
+                    None,
+                    None,
+                )
+
+            self.assertIsNone(prepared)
+            self.assertEqual(len(message_blocks), 1)
+            toast.assert_awaited_once_with("找不到要继续生成的回复。", "error")
+
+        anyio.run(exercise)
+
+    def test_immediate_cancel_keeps_staged_user_before_provider_starts(self) -> None:
+        entered = False
+
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+                staged_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                nonlocal entered
+                del (
+                    prompt,
+                    attachments,
+                    continuing,
+                    replacement_turn_id,
+                    continuation_turn_id,
+                    staged_turn_id,
+                )
+                entered = True
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            session = Session("Tester", streaming=False)
+            source = FakeMessage("source", content="hello")
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "message_blocks": [],
+            }
+            jobs = GenerationJobs()
+
+            async def cancel_before_read(
+                events: AsyncIterator[StreamEvent], block: ui.MessageBlock
+            ) -> None:
+                del block
+                job = jobs.get(session)
+                assert job is not None
+                job.cancel()
+                async for _ in events:
+                    pass
+
+            with (
+                patch.object(generation, "generation_jobs", jobs),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(generation.cl, "Message", FakeMessage),
+                patch.object(ui, "render_events", cancel_before_read),
+                patch.object(ui, "toast", AsyncMock()),
+            ):
+                await generation.run(GenerationIntent("send", "hello"), source)
+
+            turn_id = session.conversation.raw_history[0].turn_id
+            self.assertFalse(entered)
+            self.assertEqual(
+                session.conversation.raw_history,
+                (UserTurn(turn_id, "hello"),),
+            )
+            self.assertEqual(values["message_blocks"], [ui.MessageBlock(source)])
+
+        anyio.run(exercise)
+
+    def test_continuation_failure_restores_existing_reply_block(self) -> None:
+        user_message = FakeMessage("user", content="hello")
+        reply_message = FakeMessage("reply", content="replypartial")
+        user_block = ui.MessageBlock(user_message)
+        reply_block = ui.MessageBlock(reply_message)
+        session = ChatSession("Tester", streaming=False)
+        turn_id = session.conversation.append_user("hello")
+        session.conversation.append_assistant(turn_id, "reply")
+        values: dict[str, SessionValue] = {
+            "session": session,
+            "message_blocks": [user_block, reply_block],
+        }
+        generation_run = generation.GenerationRun(
+            reply_block,
+            "continue",
+            [],
+            True,
+            continuation_turn_id=turn_id,
+        )
+
+        async def exercise() -> None:
+            with (
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(
+                    generation, "_prepare", AsyncMock(return_value=generation_run)
+                ),
+                patch.object(
+                    ui,
+                    "render_events",
+                    AsyncMock(side_effect=ProviderError("provider unavailable")),
+                ),
+                patch.object(ui, "toast", AsyncMock()),
+            ):
+                await generation.run(GenerationIntent("continue", "continue"))
+
+        anyio.run(exercise)
+
+        self.assertEqual(values["message_blocks"], [user_block, reply_block])
+        self.assertEqual(reply_message.content, "reply")
+        reply_message.update.assert_awaited_once_with()
+        reply_message.remove.assert_not_awaited()
+
+    def test_provider_failure_keeps_user_block_and_uses_toast_only(self) -> None:
+        class Session(ChatSession):
+            async def events(
+                self,
+                prompt: str,
+                attachments: list[Attachment],
+                continuing: bool = False,
+                replacement_turn_id: TurnId | None = None,
+                continuation_turn_id: TurnId | None = None,
+                staged_turn_id: TurnId | None = None,
+            ) -> AsyncIterator[StreamEvent]:
+                del (
+                    prompt,
+                    attachments,
+                    continuing,
+                    replacement_turn_id,
+                    continuation_turn_id,
+                    staged_turn_id,
+                )
+                raise ProviderError("provider failed")
+                yield StreamEvent.text("unreachable")
+
+        async def exercise() -> None:
+            sent_messages.clear()
+            session = Session("Tester", streaming=False)
+            source = FakeMessage("source", content="hello")
+            message_blocks: list[ui.MessageBlock] = []
+            values: dict[str, SessionValue] = {
+                "session": session,
+                "message_blocks": message_blocks,
+            }
+            with (
+                patch.object(generation, "generation_jobs", GenerationJobs()),
+                patch.object(generation.cl, "user_session", FakeUserSession(values)),
+                patch.object(generation.cl, "Message", FakeMessage),
+                patch.object(ui, "toast", AsyncMock()) as toast,
+            ):
+                await generation.run(GenerationIntent("send", "hello"), source)
+
+            turn_id = session.conversation.raw_history[0].turn_id
+            self.assertEqual(
+                session.conversation.raw_history,
+                (UserTurn(turn_id, "hello"),),
+            )
+            self.assertEqual(values["message_blocks"], [ui.MessageBlock(source)])
+            self.assertEqual(sent_messages, [])
+            toast.assert_awaited_once_with("模型请求失败：provider failed", "error")
+
+        anyio.run(exercise)
+
     def test_terminal_job_releases_session_reference_and_registry_entry(self) -> None:
         session = ChatSession("Tester", streaming=False)
         session_ref = ref(session)
@@ -527,12 +1016,16 @@ class GenerationContractTests(unittest.TestCase):
         reply_message = FakeMessage("reply")
         user_block = ui.MessageBlock(user_message)
         reply_block = ui.MessageBlock(reply_message, sent=False)
+        session = ChatSession("Tester", True)
+        staged_turn_id = anyio.run(lambda: session.stage_user_request("prompt", []))
         values = {
-            "session": ChatSession("Tester", True),
+            "session": session,
             "message_blocks": [user_block, reply_block],
         }
         user_session = FakeUserSession(values)
-        generation_run = generation.GenerationRun(reply_block, "prompt", [], False)
+        generation_run = generation.GenerationRun(
+            reply_block, "prompt", [], False, staged_turn_id=staged_turn_id
+        )
 
         async def exercise() -> None:
             with (
@@ -554,9 +1047,7 @@ class GenerationContractTests(unittest.TestCase):
         anyio.run(exercise)
         self.assertEqual(values["message_blocks"], [user_block])
         reply_message.remove.assert_awaited_once()
-        self.assertEqual(len(sent_messages), 1)
-        self.assertEqual(sent_messages[0].type, "system_message")
-        self.assertEqual(sent_messages[0].content, "模型请求失败：provider unavailable")
+        self.assertEqual(sent_messages, [])
         sent_messages.clear()
 
     def test_empty_generation_keeps_user_block_and_shows_warning(self) -> None:
@@ -564,12 +1055,16 @@ class GenerationContractTests(unittest.TestCase):
         reply_message = FakeMessage("reply")
         user_block = ui.MessageBlock(user_message)
         reply_block = ui.MessageBlock(reply_message, sent=False)
+        session = ChatSession("Tester", True)
+        staged_turn_id = anyio.run(lambda: session.stage_user_request("prompt", []))
         values = {
-            "session": ChatSession("Tester", True),
+            "session": session,
             "message_blocks": [user_block, reply_block],
         }
         user_session = FakeUserSession(values)
-        generation_run = generation.GenerationRun(reply_block, "prompt", [], False)
+        generation_run = generation.GenerationRun(
+            reply_block, "prompt", [], False, staged_turn_id=staged_turn_id
+        )
 
         async def exercise() -> None:
             with (

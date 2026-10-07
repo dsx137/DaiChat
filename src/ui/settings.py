@@ -13,6 +13,8 @@ from src.infrastructure.config import (
     AppConfig,
     SessionSettings,
     StageSettings,
+    format_thinking,
+    normalize_thinking,
 )
 from src.infrastructure.mods import discover_frontend_mods
 from src.ui.platforms import platform_tab
@@ -66,7 +68,7 @@ def session_settings(
     frontend = StageSettings(
         platform=str(source["frontend_platform"] or ""),
         model=source["frontend_model"] or None,
-        thinking=bool(source["frontend_thinking"]),
+        thinking=normalize_thinking(source["frontend_thinking"]),
         streaming=bool(source["frontend_streaming"]),
         preset=str(source["frontend_preset"] or ""),
         mods=list(source["frontend_mods"] or []),
@@ -74,7 +76,7 @@ def session_settings(
     backend = StageSettings(
         platform=str(source["backend_platform"] or ""),
         model=source["backend_model"] or None,
-        thinking=bool(source["backend_thinking"]),
+        thinking=normalize_thinking(source["backend_thinking"]),
         streaming=bool(source["backend_streaming"]),
         preset=str(source["backend_preset"] or ""),
         mods=list(source["backend_mods"] or []),
@@ -130,8 +132,8 @@ def _stage_inputs(
     config: AppConfig,
     models: list[str],
     mods: list[str],
-) -> list[Select | Switch | PresetTextInput | MultiSelect]:
-    inputs: list[Select | Switch | PresetTextInput | MultiSelect] = [
+) -> list[Select | Switch | PresetTextInput | TextInput | MultiSelect]:
+    inputs: list[Select | Switch | PresetTextInput | TextInput | MultiSelect] = [
         Select(
             id=f"{prefix}_platform",
             label=f"{label}平台",
@@ -144,10 +146,10 @@ def _stage_inputs(
             values=_select_values(models),
             initial_value=settings.model or _UNCONFIGURED,
         ),
-        Switch(
+        TextInput(
             id=f"{prefix}_thinking",
             label=f"{label}思考模式",
-            initial=settings.thinking,
+            initial=format_thinking(settings.thinking),
         ),
         Switch(
             id=f"{prefix}_streaming",
@@ -179,14 +181,14 @@ def _session_defaults(config: AppConfig) -> JsonObject:
         "nickname": settings.nickname,
         "frontend_platform": settings.frontend.platform,
         "frontend_model": settings.frontend.model,
-        "frontend_thinking": settings.frontend.thinking,
+        "frontend_thinking": format_thinking(settings.frontend.thinking),
         "frontend_streaming": settings.frontend.streaming,
         "frontend_preset": settings.frontend.preset,
         "frontend_mods": settings.frontend.mods,
         "backend_agents_enabled": settings.backend_agents_enabled,
         "backend_platform": settings.backend.platform,
         "backend_model": settings.backend.model,
-        "backend_thinking": settings.backend.thinking,
+        "backend_thinking": format_thinking(settings.backend.thinking),
         "backend_streaming": settings.backend.streaming,
         "backend_preset": settings.backend.preset,
         "backend_mods": settings.backend.mods,

@@ -82,6 +82,34 @@ class CurrentHistoryCharacterizationTests(unittest.TestCase):
 
 
 class ConversationContractTests(unittest.TestCase):
+    def test_user_only_attempts_can_precede_later_complete_turns(self) -> None:
+        turn_ids = iter(
+            (TurnId("turn-1"), TurnId("failed-turn"), TurnId("turn-2"))
+        )
+        conversation = Conversation(turn_ids.__next__)
+        first = conversation.append_user("user-1")
+        conversation.append_assistant(first, "assistant-1")
+        failed = conversation.append_user("failed-user")
+        second = conversation.append_user("user-2")
+        conversation.append_assistant(second, "assistant-2")
+
+        complete_turns = conversation.validated_complete_turns()
+
+        self.assertEqual(
+            conversation.raw_history,
+            (
+                UserTurn(first, "user-1"),
+                AssistantTurn(first, "assistant-1"),
+                UserTurn(failed, "failed-user"),
+                UserTurn(second, "user-2"),
+                AssistantTurn(second, "assistant-2"),
+            ),
+        )
+        self.assertEqual(
+            tuple(user_turn.turn_id for user_turn, _ in complete_turns),
+            (first, second),
+        )
+
     def test_messages_projects_complete_and_incomplete_narrative_turns(self) -> None:
         turn_ids = iter((TurnId("turn-1"), TurnId("turn-2")))
         conversation = Conversation(turn_ids.__next__)
@@ -148,6 +176,26 @@ class ConversationContractTests(unittest.TestCase):
         )
         self.assertEqual(conversation.state, {"chapter": 1})
         self.assertEqual(conversation.snapshots, [PostTurnSnapshot(first, {"chapter": 1})])
+
+    def test_back_removes_only_latest_attempt_after_user_only_failure(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        first = session.conversation.append_user("user-1")
+        session.conversation.append_assistant(first, "assistant-1")
+        failed = session.conversation.append_user("failed-user")
+        second = session.conversation.append_user("user-2")
+        session.conversation.append_assistant(second, "assistant-2")
+
+        changed = anyio.run(session.go_back)
+
+        self.assertTrue(changed)
+        self.assertEqual(
+            session.conversation.raw_history,
+            (
+                UserTurn(first, "user-1"),
+                AssistantTurn(first, "assistant-1"),
+                UserTurn(failed, "failed-user"),
+            ),
+        )
 
 
 class JsonStatePatchTests(unittest.TestCase):

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import json
 import unittest
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, TypeAlias
 
 import anyio
 from pydantic import ValidationError
-from pydantic_ai import AgentRunResult
+from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError
@@ -22,16 +22,20 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, FunctionModel
 
 from src.core.agent_trace import format_agent_trace
-from src.core.chat import ChatSession, ProviderError, StreamEvent, error_message
+from src.core.chat import INTERRUPTED, ChatSession, ProviderError, StreamEvent, error_message
 from src.core.commands import process_command
 from src.core.turns import (
+    AssistantTurn,
     DeleteOperation,
+    JsonObject,
     MergeOperation,
     ModReference,
     SetOperation,
     TurnId,
+    UserTurn,
 )
 from src.infrastructure.mods import BackendEntry, ModCatalog, ModPart
 from src.infrastructure.runtime import (
@@ -42,6 +46,10 @@ from src.infrastructure.runtime import (
 
 AgentOutput: TypeAlias = AssemblerContext | ScriberPatchList | str
 AgentKeyword: TypeAlias = ModCatalog | UsageLimits | Sequence[ModelMessage] | None
+
+
+class ExpectedProviderFailure(Exception):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +97,35 @@ class _Runtime:
 
 
 class ChatSessionTests(unittest.TestCase):
+    def test_streaming_chatter_emits_thinking_before_text(self) -> None:
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+            del messages, info
+            yield {0: DeltaThinkingPart(content="reasoning ")}
+            yield {0: DeltaThinkingPart(content="details")}
+            yield "answer"
+
+        chatter = Agent(FunctionModel(stream_function=stream), output_type=str)
+        runtime = _Runtime(
+            stage_agents=_StageAgents(chatter=chatter),
+            backend_agents_enabled=False,
+        )
+        session = ChatSession(
+            "Tester", streaming=True, runtime=runtime, catalog=_catalog()
+        )
+
+        events = anyio.run(lambda: _collect_events(session))
+
+        self.assertEqual(
+            events,
+            [
+                StreamEvent.thinking("reasoning "),
+                StreamEvent.thinking("details"),
+                StreamEvent.text("answer"),
+            ],
+        )
+
     def test_assembler_context_rejects_fact_crud(self) -> None:
         with self.assertRaises(ValidationError):
             AssemblerContext.model_validate({"add": ["obsolete"], "done": True})
@@ -135,6 +172,271 @@ class ChatSessionTests(unittest.TestCase):
 
         self.assertTrue(changed)
         self.assertEqual(catalog.loaded_references, (ModReference("Root"),))
+
+    def test_request_failure_then_back_restores_retained_turn_context(self) -> None:
+        class FailingAssembler:
+            async def run(
+                self, prompt: str, **kwargs: AgentKeyword
+            ) -> _RunResult[AssemblerContext]:
+                del prompt
+                deps = kwargs["deps"]
+                assert isinstance(deps, ModCatalog)
+                deps.load("Root", path=("Other",))
+                raise ExpectedProviderFailure("assembler failed")
+
+        session = _session_with_agents(
+            FailingAssembler(), _ReplyAgent(), _ScriberAgent()
+        )
+        catalog = session._backend_context.catalog
+        first_turn_id = session.conversation.append_user("first")
+        session.conversation.state = {"chapter": 1}
+        session.conversation.append_assistant(first_turn_id, "first reply")
+        session.conversation.record_snapshot(first_turn_id, (ModReference("Root"),))
+        catalog.load("Root", path=("Child",))
+        second_mods = catalog.loaded_references
+        second_turn_id = session.conversation.append_user("second")
+        session.conversation.state = {"chapter": 2}
+        session.conversation.append_assistant(second_turn_id, "second reply")
+        session.conversation.record_snapshot(second_turn_id, second_mods)
+        session._backend_context.sync(
+            session.conversation, current_reply="second reply"
+        )
+        raw_history_before_failure = session.conversation.raw_history
+        snapshots_before_failure = tuple(session.conversation.snapshots)
+
+        with self.assertRaises(ProviderError):
+            anyio.run(lambda: _collect_events(session))
+
+        failed_turn_id = session.conversation.raw_history[-1].turn_id
+        self.assertEqual(
+            session.conversation.raw_history,
+            (*raw_history_before_failure, UserTurn(failed_turn_id, "hello")),
+        )
+        self.assertEqual(session.conversation.snapshots, list(snapshots_before_failure))
+        self.assertEqual(session.conversation.state, {"chapter": 2})
+        self.assertEqual(catalog.loaded_references, second_mods)
+
+        changed = anyio.run(session.go_back)
+
+        self.assertTrue(changed)
+        self.assertEqual(session.conversation.raw_history, raw_history_before_failure)
+        self.assertEqual(session.conversation.snapshots, list(snapshots_before_failure))
+        self.assertEqual(session.conversation.state, {"chapter": 2})
+        self.assertEqual(catalog.loaded_references, second_mods)
+        self.assertEqual(
+            session._backend_context.conversation_history,
+            (
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "first reply"},
+                {"role": "user", "content": "second"},
+                {"role": "assistant", "content": "second reply"},
+            ),
+        )
+        self.assertEqual(session._backend_context.state, {"chapter": 2})
+        self.assertEqual(session._backend_context.current_reply, "second reply")
+
+    def test_staged_request_failure_keeps_user_only_turn(self) -> None:
+        class FailingAssembler:
+            async def run(
+                self, prompt: str, **kwargs: AgentKeyword
+            ) -> _RunResult[AssemblerContext]:
+                del prompt, kwargs
+                raise ExpectedProviderFailure("assembler failed")
+
+        session = _session_with_agents(
+            FailingAssembler(), _ReplyAgent(), _ScriberAgent()
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        with self.assertRaises(ProviderError):
+            anyio.run(lambda: _collect_events(session, staged_turn_id=turn_id))
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (UserTurn(turn_id, "hello"),),
+        )
+        self.assertEqual(session.conversation.snapshots, [])
+
+    def test_request_staging_waits_for_lifecycle_mutation(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        staged = anyio.Event()
+
+        async def drive() -> None:
+            async def stage() -> None:
+                await session.stage_user_request("hello", [])
+                staged.set()
+
+            async with anyio.create_task_group() as task_group:
+                async with session._lifecycle_lock:
+                    task_group.start_soon(stage)
+                    await anyio.sleep(0)
+                    self.assertEqual(session.conversation.raw_history, ())
+                    self.assertFalse(staged.is_set())
+                await staged.wait()
+
+        anyio.run(drive)
+
+        self.assertEqual(session.conversation.messages()[0].content, "hello")
+
+    def test_staged_request_cancel_before_text_keeps_user_only_turn(self) -> None:
+        started = anyio.Event()
+
+        class WaitingAssembler:
+            async def run(
+                self, prompt: str, **kwargs: AgentKeyword
+            ) -> _RunResult[AssemblerContext]:
+                del prompt, kwargs
+                started.set()
+                await anyio.sleep_forever()
+                raise AssertionError("unreachable")
+
+        session = _session_with_agents(
+            WaitingAssembler(), _ReplyAgent(), _ScriberAgent()
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        async def drive() -> None:
+            async def consume() -> None:
+                await _collect_events(session, staged_turn_id=turn_id)
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                session.cancel()
+
+        anyio.run(drive)
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (UserTurn(turn_id, "hello"),),
+        )
+        self.assertEqual(session.conversation.snapshots, [])
+
+    def test_staged_request_cancel_after_text_keeps_interrupted_reply(self) -> None:
+        started = anyio.Event()
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str]:
+            del messages, info
+            yield "partial"
+            started.set()
+            await anyio.sleep_forever()
+
+        chatter = Agent(FunctionModel(stream_function=stream), output_type=str)
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=_Runtime(
+                stage_agents=_StageAgents(chatter=chatter),
+                backend_agents_enabled=False,
+            ),
+            catalog=_catalog(),
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        async def drive() -> None:
+            async def consume() -> None:
+                await _collect_events(session, staged_turn_id=turn_id)
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                session.cancel()
+
+        anyio.run(drive)
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (
+                UserTurn(turn_id, "hello"),
+                AssistantTurn(turn_id, f"partial{INTERRUPTED}"),
+            ),
+        )
+        self.assertEqual(
+            [snapshot.turn_id for snapshot in session.conversation.snapshots],
+            [turn_id],
+        )
+
+    def test_staged_request_failure_after_text_discards_partial_reply(self) -> None:
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str]:
+            del messages, info
+            yield "partial"
+            raise ExpectedProviderFailure("provider failed")
+
+        chatter = Agent(FunctionModel(stream_function=stream), output_type=str)
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=_Runtime(
+                stage_agents=_StageAgents(chatter=chatter),
+                backend_agents_enabled=False,
+            ),
+            catalog=_catalog(),
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        with self.assertRaises(ProviderError):
+            anyio.run(lambda: _collect_events(session, staged_turn_id=turn_id))
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (UserTurn(turn_id, "hello"),),
+        )
+        self.assertEqual(session.conversation.snapshots, [])
+
+    def test_continuation_cancel_after_text_keeps_interrupted_extension(self) -> None:
+        started = anyio.Event()
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str]:
+            del messages, info
+            yield " continuation"
+            started.set()
+            await anyio.sleep_forever()
+
+        chatter = Agent(FunctionModel(stream_function=stream), output_type=str)
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=_Runtime(
+                stage_agents=_StageAgents(chatter=chatter),
+                backend_agents_enabled=False,
+            ),
+            catalog=_catalog(),
+        )
+        turn_id = session.conversation.append_user("hello")
+        session.conversation.append_assistant(turn_id, "reply")
+
+        async def drive() -> None:
+            async def consume() -> None:
+                await _collect_events(
+                    session,
+                    continuing=True,
+                    continuation_turn_id=turn_id,
+                )
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                session.cancel()
+
+        anyio.run(drive)
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (
+                UserTurn(turn_id, "hello"),
+                AssistantTurn(turn_id, f"reply continuation{INTERRUPTED}"),
+            ),
+        )
+        self.assertEqual(
+            session._backend_context.current_reply,
+            f"reply continuation{INTERRUPTED}",
+        )
 
     def test_reconfigure_closes_old_runtime_and_resets_backend_context(self) -> None:
         class FakeRuntime:
@@ -731,32 +1033,31 @@ class ChatSessionTests(unittest.TestCase):
 
         self.assertEqual(calls, 2)
 
-    def test_direct_replacement_failure_restores_context_catalog_snapshot(self) -> None:
+    def test_direct_replacement_failure_keeps_staged_branch_and_restores_context(self) -> None:
         class FakeAgent:
             async def run(self, prompt: str, **kwargs: AgentKeyword) -> _RunResult[AssemblerContext]:
                 del prompt
                 deps = kwargs["deps"]
                 assert isinstance(deps, ModCatalog)
                 deps.load("Root", path=("Other",))
-                raise RuntimeError("assembler failed")
+                raise ExpectedProviderFailure("assembler failed")
 
         session = _session_with_agents(FakeAgent(), _ReplyAgent(), _ScriberAgent())
         catalog = session._backend_context.catalog
         catalog.load("Root", path=("Child",))
         turn_id = session.conversation.append_user("old")
         session.conversation.append_assistant(turn_id, "reply")
-        prior = catalog.loaded_references
         session.conversation.record_snapshot(turn_id, (ModReference("Root"),))
-        history = session.conversation.raw_history
-
         with self.assertRaises(ProviderError):
             anyio.run(
                 lambda: _collect_events(session, replacement_turn_id=turn_id)
             )
 
-        self.assertEqual(session.conversation.raw_history, history)
-        self.assertEqual(session.conversation.snapshots[0].mods, (ModReference("Root"),))
-        self.assertEqual(catalog.loaded_references, prior)
+        replacement = session.conversation.raw_history[0]
+        self.assertIsInstance(replacement, UserTurn)
+        self.assertEqual(replacement.content, "hello")
+        self.assertEqual(session.conversation.snapshots, [])
+        self.assertEqual(catalog.loaded_references, (ModReference("Root"),))
         self.assertIs(session._backend_context.catalog, catalog)
 
     def test_assembler_cancellation_restores_loaded_mod_snapshot(self) -> None:
@@ -940,6 +1241,56 @@ class ChatSessionTests(unittest.TestCase):
         self.assertEqual(catalog.loaded_references, retained)
         self.assertIs(session._backend_context.catalog, catalog)
 
+    def test_compaction_consumes_user_only_attempts_in_contiguous_prefix(self) -> None:
+        payloads: list[JsonObject] = []
+
+        class FakeCompactor:
+            async def run(self, prompt: str, **kwargs: AgentKeyword) -> _RunResult[str]:
+                del kwargs
+                payloads.append(json.loads(prompt))
+                return _RunResult("summary")
+
+        session = ChatSession(
+            "Tester",
+            streaming=False,
+            runtime=_Runtime(
+                backend_agents_enabled=True,
+                stage_agents=_StageAgents(compactor=FakeCompactor()),
+            ),
+        )
+        failed = session.conversation.append_user("failed")
+        first = session.conversation.append_user("first")
+        session.conversation.append_assistant(first, "first reply")
+        second = session.conversation.append_user("second")
+        session.conversation.append_assistant(second, "second reply")
+        session.conversation.state = {"chapter": 2}
+        session.conversation.record_snapshot(second)
+
+        result = anyio.run(lambda: session.compact(1))
+
+        self.assertTrue(result.changed)
+        self.assertEqual(result.compacted_turn_ids, (failed, first))
+        self.assertEqual(
+            session.conversation.raw_history,
+            (UserTurn(second, "second"), AssistantTurn(second, "second reply")),
+        )
+        self.assertEqual(session.conversation.state, {"chapter": 2})
+        self.assertEqual(
+            payloads[0]["turns"],
+            [
+                {
+                    "turn_id": str(failed),
+                    "user": {"content": "failed", "attachments": []},
+                    "assistant": None,
+                },
+                {
+                    "turn_id": str(first),
+                    "user": {"content": "first", "attachments": []},
+                    "assistant": {"content": "first reply"},
+                },
+            ],
+        )
+
 
 async def _collect_events(
     session: ChatSession,
@@ -947,6 +1298,7 @@ async def _collect_events(
     continuing: bool = False,
     replacement_turn_id: TurnId | None = None,
     continuation_turn_id: TurnId | None = None,
+    staged_turn_id: TurnId | None = None,
 ) -> list[StreamEvent]:
     return [
         event
@@ -956,6 +1308,7 @@ async def _collect_events(
             continuing=continuing,
             replacement_turn_id=replacement_turn_id,
             continuation_turn_id=continuation_turn_id,
+            staged_turn_id=staged_turn_id,
         )
     ]
 

@@ -20,7 +20,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
 from pydantic_ai.usage import UsageLimits
 
 from src.core.turns import PatchOperation
@@ -218,13 +218,20 @@ def drop_backend_mod(
         raise ModelRetry(str(error)) from None
 
 
+def _thinking_settings(platform: PlatformConfig, thinking: str | bool) -> dict[str, str | bool]:
+    if platform.channel.casefold() == "openai":
+        efforts: dict[str | bool, str] = dict(OPENAI_REASONING_EFFORT_MAP)
+        return {"openai_reasoning_effort": efforts.get(thinking, str(thinking))}
+    return {"thinking": thinking}
+
+
 def build_stage_agents(
     frontend_platform: PlatformConfig,
     frontend_model_name: str,
-    frontend_thinking: bool = False,
+    frontend_thinking: str | bool = False,
     backend_platform: PlatformConfig | None = None,
     backend_model_name: str | None = None,
-    backend_thinking: bool = False,
+    backend_thinking: str | bool = False,
     backend_preset: str = "",
     *,
     backend_agents_enabled: bool = True,
@@ -233,7 +240,7 @@ def build_stage_agents(
     allocated_models = [frontend_model]
     try:
         if backend_agents_enabled:
-            compactor_settings: ModelSettings = {"thinking": backend_thinking}
+            compactor_settings = _thinking_settings(backend_platform or frontend_platform, backend_thinking)
             backend_model = (
                 frontend_model
                 if backend_platform is None and backend_model_name is None
@@ -245,8 +252,8 @@ def build_stage_agents(
             allocated_models.append(backend_model)
         else:
             backend_model = frontend_model
-            compactor_settings = {"thinking": frontend_thinking}
-        chatter_settings: ModelSettings = {"thinking": frontend_thinking, "tool_choice": "none"}
+            compactor_settings = _thinking_settings(frontend_platform, frontend_thinking)
+        chatter_settings = {**_thinking_settings(frontend_platform, frontend_thinking), "tool_choice": "none"}
         return StageAgents(
             assembler=(
                 Agent(

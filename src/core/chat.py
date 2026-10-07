@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import datetime
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, assert_never
 
 import anyio
 from pydantic_ai.messages import (
@@ -15,8 +15,13 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
     SystemPromptPart,
     TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
     UserContent,
     UserPromptPart,
 )
@@ -25,7 +30,7 @@ from src.core.backend_context import BackendContext
 from src.core.agent_trace import format_agent_trace, format_scriber_operations
 from src.core.context import parse_preset
 from src.core.messages import Attachment, Message, Role
-from src.core.turns import TurnId, UserTurn
+from src.core.turns import JsonObject, TurnId, UserTurn
 if TYPE_CHECKING:
     from src.core.turns import ModReference
     from src.infrastructure.mods import ModCatalog
@@ -193,27 +198,16 @@ class ChatSession:
         from src.core.turns import AssistantTurn, UserTurn
 
         records = self.conversation.raw_history
-        if not records:
-            return False
-        match records[-1]:
-            case AssistantTurn():
-                boundary = records[:-1]
-            case UserTurn():
-                boundary = records
-        target: TurnId | None = None
-        for record in reversed(boundary):
+        for record in reversed(records):
             match record:
-                case AssistantTurn(turn_id=turn_id):
-                    target = turn_id
+                case UserTurn(turn_id=turn_id):
+                    self.conversation.truncate_from(turn_id)
                     break
-                case UserTurn():
+                case AssistantTurn():
                     continue
-        if target is None:
-            self.conversation.truncate_from(records[0].turn_id)
-        else:
-            self.conversation.truncate_after(target)
-        self._backend_context.reset()
-        self._backend_context.restore_catalog(self.conversation.current_mods())
+                case unreachable:
+                    assert_never(unreachable)
+        self._restore_backend_context(self.conversation.current_mods() or ())
         return True
 
     async def replace_reply(self, content: str) -> MutationResult:
@@ -221,7 +215,7 @@ class ChatSession:
             return await self._replace_reply(content)
 
     async def _replace_reply(self, content: str) -> MutationResult:
-        from src.core.turns import AssistantTurn
+        from src.core.turns import AssistantTurn, UserTurn
 
         if not content.strip():
             return MutationResult(False)
@@ -229,22 +223,58 @@ class ChatSession:
         match latest:
             case AssistantTurn(turn_id=turn_id):
                 user_turn = self.replacement_user_turn(turn_id)
-            case _:
+            case UserTurn(turn_id=turn_id) as user_turn:
+                pass
+            case None:
                 return MutationResult(False)
+            case unreachable:
+                assert_never(unreachable)
         if user_turn is None:
             return MutationResult(False)
-        self._backend_context.reset()
-        self._backend_context.restore_catalog(self.conversation.current_mods())
-        self.conversation.replace_assistant(turn_id, content)
+        self._restore_backend_context(self.conversation.current_mods() or ())
+        match latest:
+            case AssistantTurn():
+                self.conversation.replace_assistant(turn_id, content)
+            case UserTurn():
+                self.conversation.append_assistant(turn_id, content)
+            case None:
+                raise AssertionError("latest turn disappeared")
+            case unreachable:
+                assert_never(unreachable)
         warning, success_detail = await self._scribe_full_turn(turn_id, content)
         return MutationResult(True, warning, success_detail=success_detail)
+
+    async def stage_user_request(
+        self,
+        prompt: str,
+        attachments: Sequence[Attachment],
+        replacement_turn_id: TurnId | None = None,
+    ) -> TurnId:
+        async with self._lifecycle_lock:
+            return self._stage_user_request(prompt, attachments, replacement_turn_id)
+
+    def _stage_user_request(
+        self,
+        prompt: str,
+        attachments: Sequence[Attachment],
+        replacement_turn_id: TurnId | None = None,
+    ) -> TurnId:
+        if self._closed:
+            raise SessionClosedError("Chat session is closed")
+        if replacement_turn_id is not None:
+            if self.replacement_user_turn(replacement_turn_id) is None:
+                raise ProviderError("Conversation branch is no longer active")
+            self.conversation.truncate_from(replacement_turn_id)
+        turn_id = self.conversation.append_user(prompt, attachments)
+        self._restore_backend_context(self.conversation.current_mods() or ())
+        return turn_id
 
     async def compact(self, retention: int) -> MutationResult:
         async with self._lifecycle_lock:
             return await self._compact(retention)
 
     async def _compact(self, retention: int) -> MutationResult:
-        from src.core.turns import ContractError, Summary
+        from src.core.turns import AssistantTurn, ContractError, Summary, UserTurn
 
         if retention < 1:
             return MutationResult(False)
@@ -262,21 +292,29 @@ class ChatSession:
             return MutationResult(False, "History compaction requires backend agents.")
         stages = runtime.stage_agents
         prior_summary = self.conversation.summary
-        compacted_turn_ids = tuple(user_turn.turn_id for user_turn, _ in eligible)
         boundary_turn_id = eligible[-1][1].turn_id
         boundary_snapshot = next(
             snapshot
             for snapshot in self.conversation.snapshots
             if snapshot.turn_id == boundary_turn_id
         )
-        retained_raw_history = [
-            record
-            for record in self.conversation.raw_history
-            if record.turn_id not in compacted_turn_ids
-        ]
+        raw_history = self.conversation.raw_history
+        boundary_index = next(
+            index
+            for index, record in enumerate(raw_history)
+            if isinstance(record, AssistantTurn) and record.turn_id == boundary_turn_id
+        )
+        compacted_raw_history = raw_history[: boundary_index + 1]
+        retained_raw_history = raw_history[boundary_index + 1 :]
+        compacted_turn_ids = tuple(
+            record.turn_id
+            for record in compacted_raw_history
+            if isinstance(record, UserTurn)
+        )
         retained_snapshot_ids = {
-            assistant_turn.turn_id
-            for _, assistant_turn in complete_turns[len(eligible) :]
+            record.turn_id
+            for record in retained_raw_history
+            if isinstance(record, AssistantTurn)
         }
         retained_snapshots = [
             snapshot
@@ -285,27 +323,50 @@ class ChatSession:
         ]
         boundary_state = deepcopy(boundary_snapshot.state)
         boundary_mods = boundary_snapshot.mods
+        current_state = deepcopy(self.conversation.state)
+        payload_turns: list[JsonObject] = []
+        index = 0
+        while index < len(compacted_raw_history):
+            user_turn = compacted_raw_history[index]
+            if not isinstance(user_turn, UserTurn):
+                raise ProviderError("History compaction failed.")
+            following = (
+                compacted_raw_history[index + 1]
+                if index + 1 < len(compacted_raw_history)
+                else None
+            )
+            assistant_turn = (
+                following
+                if isinstance(following, AssistantTurn)
+                and following.turn_id == user_turn.turn_id
+                else None
+            )
+            payload_turns.append(
+                {
+                    "turn_id": str(user_turn.turn_id),
+                    "user": {
+                        "content": user_turn.content,
+                        "attachments": [
+                            {
+                                "data_base64": b64encode(attachment.data).decode("ascii"),
+                                "filename": attachment.filename,
+                                "mime_type": attachment.mime_type,
+                            }
+                            for attachment in user_turn.attachments
+                        ],
+                    },
+                    "assistant": (
+                        {"content": assistant_turn.content}
+                        if assistant_turn is not None
+                        else None
+                    ),
+                }
+            )
+            index += 2 if assistant_turn is not None else 1
         payload = json.dumps(
             {
                 "summary": prior_summary.content if prior_summary is not None else None,
-                "turns": [
-                    {
-                        "turn_id": str(user_turn.turn_id),
-                        "user": {
-                            "content": user_turn.content,
-                            "attachments": [
-                                {
-                                    "data_base64": b64encode(attachment.data).decode("ascii"),
-                                    "filename": attachment.filename,
-                                    "mime_type": attachment.mime_type,
-                                }
-                                for attachment in user_turn.attachments
-                            ],
-                        },
-                        "assistant": {"content": assistant_turn.content},
-                    }
-                    for user_turn, assistant_turn in eligible
-                ],
+                "turns": payload_turns,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -331,25 +392,16 @@ class ChatSession:
         self.conversation.compacted_boundary_mods = boundary_mods
         self.conversation.replace_raw_history(retained_raw_history)
         self.conversation.snapshots = retained_snapshots
-        self.conversation.state = deepcopy(boundary_state)
-        self._backend_context.sync(self.conversation)
-        self._backend_context.restore_catalog(self.conversation.current_mods())
+        self.conversation.state = current_state
+        self._restore_backend_context(self.conversation.current_mods() or ())
         return MutationResult(True, compacted_turn_ids=compacted_turn_ids)
 
     def replacement_user_turn(self, turn_id: TurnId) -> UserTurn | None:
-        from src.core.turns import AssistantTurn, UserTurn
+        from src.core.turns import UserTurn
 
-        for index, record in enumerate(self.conversation.raw_history):
-            if not isinstance(record, UserTurn) or record.turn_id != turn_id:
-                continue
-            following = (
-                self.conversation.raw_history[index + 1]
-                if index + 1 < len(self.conversation.raw_history)
-                else None
-            )
-            if isinstance(following, AssistantTurn) and following.turn_id == turn_id:
+        for record in self.conversation.raw_history:
+            if isinstance(record, UserTurn) and record.turn_id == turn_id:
                 return record
-            return None
         return None
 
     def latest_assistant_turn_id(self) -> TurnId | None:
@@ -384,6 +436,7 @@ class ChatSession:
         continuing: bool = False,
         replacement_turn_id: TurnId | None = None,
         continuation_turn_id: TurnId | None = None,
+        staged_turn_id: TurnId | None = None,
     ) -> AsyncIterator[StreamEvent]:
         async with self._lifecycle_lock:
             async for event in self._events(
@@ -392,6 +445,7 @@ class ChatSession:
                 continuing,
                 replacement_turn_id,
                 continuation_turn_id,
+                staged_turn_id,
             ):
                 yield event
 
@@ -402,6 +456,7 @@ class ChatSession:
         continuing: bool = False,
         replacement_turn_id: TurnId | None = None,
         continuation_turn_id: TurnId | None = None,
+        staged_turn_id: TurnId | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if self._closed:
             raise SessionClosedError("Chat session is closed")
@@ -410,7 +465,6 @@ class ChatSession:
             raise ProviderError(UNCONFIGURED_RUNTIME_ERROR)
         stages = runtime.stage_agents
         catalog = self._backend_context.catalog
-        catalog_snapshot = catalog.loaded_references
 
         from src.core.context import (
             BackendProjectionContext,
@@ -420,15 +474,15 @@ class ChatSession:
             restore_transaction,
             snapshot_transaction,
         )
-        from src.core.turns import AssistantTurn, Conversation
-        if replacement_turn_id is not None and (
-            continuing or continuation_turn_id is not None
+        from src.core.turns import AssistantTurn, Conversation, UserTurn
+        if staged_turn_id is not None and (
+            continuing or continuation_turn_id is not None or replacement_turn_id is not None
         ):
+            raise ProviderError("Staged requests cannot replace or continue")
+        if replacement_turn_id is not None and continuing:
             raise ProviderError("Conversation cannot replace and continue simultaneously")
         if continuation_turn_id is not None and not continuing:
             raise ProviderError("Conversation continuation requires continuation mode")
-        if replacement_turn_id is not None and self.replacement_user_turn(replacement_turn_id) is None:
-            raise ProviderError("Conversation branch is no longer active")
         continuation_user = None
         if continuing:
             continuation_turn_id = continuation_turn_id or self.latest_assistant_turn_id()
@@ -437,12 +491,26 @@ class ChatSession:
             continuation_user = self.replacement_user_turn(continuation_turn_id)
             if continuation_user is None:
                 raise ProviderError("Conversation cannot continue without an assistant turn")
+        else:
+            staged_turn_id = staged_turn_id or self._stage_user_request(
+                prompt, attachments, replacement_turn_id
+            )
+            latest = self.conversation.raw_history[-1]
+            match latest:
+                case UserTurn(turn_id=turn_id) as staged_user if turn_id == staged_turn_id:
+                    prompt = staged_user.content
+                    attachments = list(staged_user.attachments)
+                case UserTurn() | AssistantTurn():
+                    raise ProviderError("Staged request is no longer active")
+                case unreachable:
+                    assert_never(unreachable)
         snapshot = snapshot_transaction(self.conversation)
+        catalog_snapshot = catalog.loaded_references
         projection_conversation = self.conversation
-        if replacement_turn_id is not None:
+        if staged_turn_id is not None:
             projection_conversation = Conversation()
             restore_transaction(projection_conversation, snapshot)
-            projection_conversation.truncate_from(replacement_turn_id)
+            projection_conversation.truncate_from(staged_turn_id)
         elif continuation_turn_id is not None:
             projection_conversation = Conversation()
             restore_transaction(projection_conversation, snapshot)
@@ -502,14 +570,28 @@ class ChatSession:
                 )
                 history = _model_history(projection.messages[:-1])
                 if self.streaming:
-                    async with stages.chatter.run_stream(
+                    async with stages.chatter.run_stream_events(
                         _user_content(projection.current),
                         message_history=history,
                         usage_limits=stages.chatter_limits,
-                    ) as streamed:
-                        async for content in streamed.stream_text(delta=True):
-                            reply += content
-                            yield StreamEvent.text(content)
+                    ) as events:
+                        async for event in events:
+                            match event:  # noqa: MATCH_OK - lifecycle events carry no content
+                                case (
+                                    PartStartEvent(part=ThinkingPart(content=content))
+                                    | PartDeltaEvent(
+                                        delta=ThinkingPartDelta(content_delta=content)
+                                    )
+                                ) if content:
+                                    yield StreamEvent.thinking(content)
+                                case (
+                                    PartStartEvent(part=TextPart(content=content))
+                                    | PartDeltaEvent(
+                                        delta=TextPartDelta(content_delta=content)
+                                    )
+                                ) if content:
+                                    reply += content
+                                    yield StreamEvent.text(content)
                 else:
                     chatted = await stages.chatter.run(
                         _user_content(projection.current),
@@ -519,9 +601,9 @@ class ChatSession:
                     reply = chatted.output
                     if reply:
                         yield StreamEvent.text(reply)
-                turn_id = self._commit_reply(
-                    prompt, attachments, reply, continuation_turn_id, replacement_turn_id
-                )
+                if not reply.strip():
+                    raise ProviderError("Empty response from chat")
+                turn_id = self._commit_reply(reply, staged_turn_id, continuation_turn_id)
                 self._backend_context.sync(
                     self.conversation,
                     current_reply=self.conversation.raw_history[-1].content,
@@ -579,19 +661,13 @@ class ChatSession:
                 else:
                     self.conversation.record_snapshot(turn_id)
             except (GeneratorExit, anyio.get_cancelled_exc_class()):
-                if replacement_turn_id is not None:
-                    restore_transaction(self.conversation, snapshot)
-                    self._restore_backend_context(catalog_snapshot)
-                elif reply and not prose_committed and continuation_turn_id is None:
+                if reply and not prose_committed:
                     turn_id = self._commit_reply(
-                        prompt,
-                        attachments,
-                        reply + INTERRUPTED,
-                        continuation_turn_id,
+                        reply + INTERRUPTED, staged_turn_id, continuation_turn_id
                     )
                     self._backend_context.sync(
                         self.conversation,
-                        current_reply=reply + INTERRUPTED,
+                        current_reply=self.conversation.raw_history[-1].content,
                     )
                     self.conversation.record_snapshot(
                         turn_id,
@@ -613,24 +689,18 @@ class ChatSession:
 
     def _commit_reply(
         self,
-        prompt: str,
-        attachments: list[Attachment],
         reply: str,
+        staged_turn_id: TurnId | None,
         continuation_turn_id: TurnId | None,
-        replacement_turn_id: TurnId | None = None,
     ) -> TurnId:
-        if replacement_turn_id is not None:
-            self.conversation.truncate_from(replacement_turn_id)
-            turn_id = self.conversation.append_user(prompt, attachments)
-            self.conversation.append_assistant(turn_id, reply)
-            return turn_id
         if continuation_turn_id is not None:
             self.conversation.truncate_after(continuation_turn_id)
             self.conversation.append_to_assistant(continuation_turn_id, reply)
             return continuation_turn_id
-        turn_id = self.conversation.append_user(prompt, attachments)
-        self.conversation.append_assistant(turn_id, reply)
-        return turn_id
+        if staged_turn_id is None:
+            raise ProviderError("Generation requires a staged user request")
+        self.conversation.append_assistant(staged_turn_id, reply)
+        return staged_turn_id
 
     async def _scribe_full_turn(
         self, turn_id: TurnId, assistant_content: str

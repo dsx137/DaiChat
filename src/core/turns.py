@@ -252,10 +252,6 @@ class Conversation:
         turn_id = self._id_factory()
         if any(record.turn_id == turn_id for record in self._raw_history):
             raise ContractError(f"duplicate turn id: {turn_id}")
-        if self._raw_history and isinstance(self._raw_history[-1], UserTurn):
-            raise ContractError(
-                "cannot append a user turn after an incomplete user turn"
-            )
         self._raw_history.append(UserTurn(turn_id, content, tuple(attachments)))
         return turn_id
 
@@ -335,22 +331,31 @@ class Conversation:
                     if turn_id in turn_ids:
                         raise ContractError("duplicate turn id")
                     turn_ids.add(turn_id)
-                    if index + 1 == len(self._raw_history):
-                        break
-                    match self._raw_history[index + 1]:
+                    following = (
+                        self._raw_history[index + 1]
+                        if index + 1 < len(self._raw_history)
+                        else None
+                    )
+                    match following:
                         case AssistantTurn(turn_id=assistant_turn_id) as assistant_turn if assistant_turn_id == turn_id:
                             complete_turns.append((user_turn, assistant_turn))
                             index += 2
-                        case _:
-                            raise ContractError("raw history turns must be paired")
-                case _:
+                        case UserTurn() | None:
+                            index += 1
+                        case AssistantTurn():
+                            raise ContractError(
+                                "assistant turn must follow its matching user turn"
+                            )
+                        case unreachable:
+                            assert_never(unreachable)
+                case AssistantTurn():
                     raise ContractError("raw history must begin with a user turn")
-        assistant_turn_ids = {assistant_turn.turn_id for _, assistant_turn in complete_turns}
-        snapshot_turn_ids: set[TurnId] = set()
-        for snapshot in self.snapshots:
-            if snapshot.turn_id not in assistant_turn_ids or snapshot.turn_id in snapshot_turn_ids:
-                raise ContractError("snapshots must match complete assistant turns")
-            snapshot_turn_ids.add(snapshot.turn_id)
+                case unreachable:
+                    assert_never(unreachable)
+        assistant_turn_ids = tuple(
+            assistant_turn.turn_id for _, assistant_turn in complete_turns
+        )
+        snapshot_turn_ids = tuple(snapshot.turn_id for snapshot in self.snapshots)
         if snapshot_turn_ids != assistant_turn_ids:
             raise ContractError("snapshots must match complete assistant turns")
         return tuple(complete_turns)
