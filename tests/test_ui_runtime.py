@@ -11,16 +11,30 @@ import anyio
 from chainlit.input_widget import Select
 from google.genai.errors import ServerError, UnknownApiResponseError
 from pydantic_ai import Agent
+from pydantic_ai.models import DEFAULT_HTTP_TIMEOUT
+from pydantic_ai.providers.google import GoogleProvider
 
 from src.infrastructure.config import AppConfig, PlatformConfig, SessionSettings, StageSettings
-from src.infrastructure.runtime import _close_stage_agents, build_runtime, model_for
+from src.infrastructure.runtime import (
+    _SseCommentTransport,
+    _close_stage_agents,
+    build_runtime,
+    model_for,
+)
 from src.ui.handlers import _session_for
 from src.ui.settings import session_settings, settings_tabs
 
 
-def _stream_gemini(body: bytes, status: int = 200) -> str:
+def _stream_gemini(
+    body: bytes,
+    status: int = 200,
+    base_path: str = "",
+    request_paths: list[str] | None = None,
+) -> str:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
+            if request_paths is not None:
+                request_paths.append(self.path)
             self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(status)
             self.send_header("Content-Type", "text/event-stream")
@@ -42,7 +56,7 @@ def _stream_gemini(body: bytes, status: int = 200) -> str:
                 PlatformConfig(
                     channel="gemini",
                     api_key="test-key",
-                    base_url=f"http://127.0.0.1:{server.server_port}",
+                    base_url=f"http://127.0.0.1:{server.server_port}{base_path}",
                 ),
                 "gemini-2.0-flash",
             )
@@ -74,6 +88,112 @@ class RuntimeConfigurationTests(unittest.TestCase):
             _stream_gemini(b"data: {not-json}\n\n")
         with self.assertRaises(ServerError):
             _stream_gemini(b'{"error":{"message":"upstream failed"}}', status=500)
+
+    def test_gemini_v1_base_url_uses_v1_endpoint_without_duplicate_segment(self) -> None:
+        payload = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "hello"}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        ).encode()
+        for base_path in ("/go/v1", "/go/v1/"):
+            request_paths: list[str] = []
+            self.assertEqual(
+                _stream_gemini(
+                    b"data: " + payload + b"\n\n",
+                    base_path=base_path,
+                    request_paths=request_paths,
+                ),
+                "hello",
+            )
+            self.assertEqual(
+                request_paths,
+                ["/go/v1/models/gemini-2.0-flash:streamGenerateContent?alt=sse"],
+            )
+
+    def test_gemini_v1_normalization_is_limited_to_terminal_segment(self) -> None:
+        cases = (
+            ("http://example.test/go/v1", "http://example.test/go", "v1", True),
+            ("http://example.test/go/v1/", "http://example.test/go", "v1", True),
+            ("http://example.test/go", "http://example.test/go", "v1beta", False),
+            (
+                "http://example.test/go/v1/nested",
+                "http://example.test/go/v1/nested",
+                "v1beta",
+                False,
+            ),
+            (
+                "http://example.test/go?version=/v1",
+                "http://example.test/go?version=/v1",
+                "v1beta",
+                False,
+            ),
+            ("http://example.test/v1beta", "http://example.test/v1beta", "v1beta", False),
+            ("http://example.test/v10", "http://example.test/v10", "v1beta", False),
+            (None, "https://generativelanguage.googleapis.com/", "v1beta", False),
+        )
+        for case in cases:
+            with self.subTest(base_url=case[0]):
+                base_url, expected_base_url, expected_api_version, matched = case
+                model = model_for(
+                    PlatformConfig(
+                        channel="gemini",
+                        api_key="test-key",
+                        base_url=base_url or "",
+                    ),
+                    "gemini-2.0-flash",
+                )
+                provider = model.provider
+                self.assertIsInstance(provider, GoogleProvider)
+                http_client = provider.client._api_client._http_options.httpx_async_client
+
+                async def close_provider() -> None:
+                    async with provider:
+                        pass
+                    await provider.client.aio.aclose()
+                    provider.client.close()
+
+                try:
+                    options = provider.client._api_client._http_options
+                    self.assertEqual(str(options.base_url), expected_base_url)
+                    self.assertEqual(options.api_version, expected_api_version)
+                    if matched:
+                        self.assertIs(http_client, provider._own_http_client)
+                        self.assertIsNotNone(http_client)
+                        assert http_client is not None
+                        self.assertEqual(http_client.timeout.read, DEFAULT_HTTP_TIMEOUT)
+                        self.assertIsInstance(http_client._transport, _SseCommentTransport)
+                finally:
+                    anyio.run(close_provider)
+                if matched:
+                    self.assertIsNotNone(http_client)
+                    assert http_client is not None
+                    self.assertTrue(http_client.is_closed)
+
+    def test_non_gemini_base_url_is_unchanged(self) -> None:
+        model = model_for(
+            PlatformConfig(
+                channel="openai",
+                api_key="test-key",
+                base_url="http://example.test/go/v1",
+            ),
+            "model",
+        )
+
+        async def close() -> None:
+            await model.provider.client.close()
+
+        try:
+            self.assertEqual(str(model.provider.client.base_url), "http://example.test/go/v1/")
+        finally:
+            anyio.run(close)
 
     def test_missing_frontend_credentials_do_not_allocate_runtime(self) -> None:
         config = AppConfig(platforms={"frontend": PlatformConfig()})

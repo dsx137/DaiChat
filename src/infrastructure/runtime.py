@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Thread
 from typing import TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 import anyio
 import httpx
+from google.genai import Client
 from pydantic_ai import Agent
 from pydantic_ai.models import DEFAULT_HTTP_TIMEOUT, Model
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -112,7 +114,26 @@ def _google_http_client() -> httpx.AsyncClient:
 class _KeepaliveGoogleProvider(GoogleProvider):
     def __init__(self, *, api_key: str, base_url: str | None) -> None:
         http_client = _google_http_client()
-        super().__init__(api_key=api_key, base_url=base_url, http_client=http_client)
+        if base_url is not None:
+            url = urlsplit(base_url)
+            path = url.path.rstrip("/")
+            if path == "/v1" or path.endswith("/v1"):
+                http_options = self._build_http_options(
+                    http_client=http_client,
+                    base_url=urlunsplit(
+                        (url.scheme, url.netloc, path[:-3], url.query, url.fragment)
+                    ),
+                )
+                http_options.api_version = "v1"
+                super().__init__(
+                    client=Client(api_key=api_key, http_options=http_options)
+                )
+            else:
+                super().__init__(
+                    api_key=api_key, base_url=base_url, http_client=http_client
+                )
+        else:
+            super().__init__(api_key=api_key, base_url=None, http_client=http_client)
         self._own_http_client = http_client
         self._http_client_factory = _google_http_client
 
