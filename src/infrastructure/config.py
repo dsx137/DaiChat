@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -20,9 +21,7 @@ from src.core.turns import JsonValue
 
 DATA_DIRECTORY: Final = Path("data")
 DATA_PATH: Final = DATA_DIRECTORY / "data.json"
-MODS_PATH: Final = DATA_DIRECTORY / "mods"
-BACKEND_MODS_PATH: Final = MODS_PATH / "backend"
-FRONTEND_MODS_PATH: Final = MODS_PATH / "frontend"
+FRONTEND_MODS_PATH: Final = DATA_DIRECTORY / "mods"
 _WRITE_LOCK: Final = threading.Lock()
 
 
@@ -91,8 +90,6 @@ class SessionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     frontend: StageSettings = Field(default_factory=StageSettings)
-    backend: StageSettings = Field(default_factory=StageSettings)
-    backend_agents_enabled: bool = True
     nickname: str = "Assistant"
 
 
@@ -124,8 +121,15 @@ def load_config(path: Path = DATA_PATH) -> AppConfig:
     if not path.exists():
         return AppConfig()
     try:
-        return AppConfig.model_validate_json(path.read_bytes())
-    except (OSError, ValidationError) as error:
+        raw = path.read_bytes()
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            session = payload.get("session")
+            if isinstance(session, dict):
+                session.pop("backend", None)
+                session.pop("backend_agents_enabled", None)
+        return AppConfig.model_validate(payload)
+    except (OSError, UnicodeDecodeError, ValidationError, json.JSONDecodeError) as error:
         raise ConfigError(path, str(error)) from error
 
 
@@ -193,9 +197,5 @@ def apply_platform_settings(config: AppConfig, settings: PlatformSettings) -> No
             del config.platforms[settings.platform]
             if config.session.frontend.platform == settings.platform:
                 config.session.frontend = config.session.frontend.model_copy(
-                    update={"platform": "", "model": None}
-                )
-            if config.session.backend.platform == settings.platform:
-                config.session.backend = config.session.backend.model_copy(
                     update={"platform": "", "model": None}
                 )

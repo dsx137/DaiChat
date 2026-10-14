@@ -5,7 +5,7 @@ from typing import assert_never
 
 import chainlit as cl
 
-from src.core.chat import ChatSession, ProviderError, Role
+from src.core.chat import ChatSession, ProviderError, Role, error_message
 from src.core.commands import GenerationIntent
 from src.core.messages import Attachment, Message
 from src.core.turns import TurnId
@@ -42,7 +42,9 @@ def reconcile(session: ChatSession) -> GenerationResult | None:
     return job.result
 
 
-async def reconcile_blocks(session: ChatSession) -> GenerationResult | None:
+async def reconcile_blocks(
+    session: ChatSession, *, pending_source: cl.Message | None = None
+) -> GenerationResult | None:
     job = generation_jobs.get(session)
     session_id = cl.user_session.get("session_id")
     terminal_session_id = session_id if isinstance(session_id, str) else None
@@ -63,15 +65,17 @@ async def reconcile_blocks(session: ChatSession) -> GenerationResult | None:
     if not isinstance(message_blocks, list):
         return result
     messages = session.conversation.messages()
+    edited_source_index = _edited_source_index(pending_source, message_blocks, messages)
+    reconcile_count = edited_source_index if edited_source_index is not None else len(messages)
     await ui.truncate_blocks(message_blocks, len(messages))
-    for index, block in enumerate(message_blocks):
+    for index, block in enumerate(message_blocks[:reconcile_count]):
         message = messages[index]
         if block.message.content != message.content:
             block.message.content = message.content
             await block.message.update()
         if message.role is Role.ASSISTANT:
             await ui.set_reply_actions(block)
-    while len(message_blocks) < len(messages):
+    while len(message_blocks) < reconcile_count:
         message = messages[len(message_blocks)]
         if message.role is not Role.ASSISTANT:
             break
@@ -96,7 +100,7 @@ async def run(
     if not isinstance(session, ChatSession):
         await ui.toast("会话未初始化，请重新打开聊天。", "error")
         return
-    await reconcile_blocks(session)
+    await reconcile_blocks(session, pending_source=source if intent.mode == "send" else None)
     if not generation_jobs.reserve(session):
         await ui.toast("当前回复仍在生成，请稍后再试。", "warning")
         return
@@ -154,7 +158,7 @@ async def run(
                     assert_never(unreachable)
     except ProviderError as error:
         provider_error = error
-        await ui.toast(f"模型请求失败：{error}", "error")
+        await ui.toast(f"模型请求失败：{error_message(error)}", "error")
     finally:
         messages = session.conversation.messages()
         failed = provider_error is not None or (
@@ -229,6 +233,10 @@ async def _prepare(
                     _turn_id(messages, edited_source_index),
                 )
                 await ui.truncate_blocks(message_blocks, edited_source_index + 1)
+                user_message = message_blocks[edited_source_index].message
+                user_message.content = intent.prompt
+                user_message.elements = source.elements
+                await user_message.update()
                 return GenerationRun(
                     ui.MessageBlock(cl.Message(content=""), sent=False),
                     intent.prompt,

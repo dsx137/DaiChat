@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from src.infrastructure.config import (
     AppConfig,
+    ConfigError,
     PlatformConfig,
     PlatformSettings,
     SessionSettings,
@@ -21,6 +22,32 @@ from src.infrastructure.config import (
 
 
 class ConfigPersistenceTests(unittest.TestCase):
+    def test_load_config_wraps_invalid_utf8(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_bytes(b"\xff")
+
+            with self.assertRaises(ConfigError) as raised:
+                load_config(path)
+
+        self.assertIsInstance(raised.exception.__cause__, UnicodeDecodeError)
+
+    def test_load_config_ignores_removed_backend_and_mod_settings(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(
+                '{"platforms": {}, "session": {"nickname": "Tester", '
+                '"frontend": {"platform": "", "model": null, "mods": []}, '
+                '"backend": {"platform": "old", "mods": ["old.yaml"]}, '
+                '"backend_agents_enabled": true}}',
+                encoding="utf-8",
+            )
+
+            config = load_config(path)
+
+        self.assertEqual(config.session.nickname, "Tester")
+        self.assertEqual(config.session.frontend, StageSettings())
+
     def test_chainlit_project_session_timeout_is_one_day(self) -> None:
         config_path = Path(__file__).parents[1] / ".chainlit" / "config.toml"
 
@@ -46,15 +73,7 @@ class ConfigPersistenceTests(unittest.TestCase):
                         model="model-a",
                         thinking=True,
                         preset="frontend preset",
-                        mods=["front.py"],
                     ),
-                    backend=StageSettings(
-                        platform="primary",
-                        model="model-a",
-                        preset="backend preset",
-                        mods=["back.py"],
-                    ),
-                    backend_agents_enabled=False,
                     nickname="Tester",
                 ),
             )
@@ -148,12 +167,11 @@ class ConfigPersistenceTests(unittest.TestCase):
             ),
         )
 
-    def test_delete_platform_clears_both_stage_references(self) -> None:
+    def test_delete_platform_clears_frontend_reference(self) -> None:
         config = AppConfig(
             platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])},
             session=SessionSettings(
                 frontend=StageSettings(platform="primary", model="model-a"),
-                backend=StageSettings(platform="primary", model="model-a"),
             ),
         )
 
@@ -168,4 +186,3 @@ class ConfigPersistenceTests(unittest.TestCase):
 
         self.assertEqual(config.platforms, {})
         self.assertEqual(config.session.frontend, StageSettings())
-        self.assertEqual(config.session.backend, StageSettings())

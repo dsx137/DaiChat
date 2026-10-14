@@ -106,31 +106,6 @@ async def render_events(
                         block.steps.append(step)
                         step_kind = "thinking"
                     await step.stream_token(event.content)
-                case "step_start":
-                    if step is not None:
-                        await stack.aclose()
-                        stack = AsyncExitStack()
-                    step = await stack.enter_async_context(
-                        cl.Step(
-                            name=event.content,
-                            type="tool",
-                            show_input=False,
-                            default_open=True,
-                        )
-                    )
-                    block.steps.append(step)
-                    step_kind = "stage"
-                case "step_output":
-                    if step_kind != "stage":
-                        if step is not None:
-                            await stack.aclose()
-                            stack = AsyncExitStack()
-                        step = await stack.enter_async_context(
-                            cl.Step(name="步骤", type="tool", show_input=False)
-                        )
-                        block.steps.append(step)
-                        step_kind = "stage"
-                    await step.stream_token(event.content)
                 case "notice":
                     if step is not None:
                         await stack.aclose()

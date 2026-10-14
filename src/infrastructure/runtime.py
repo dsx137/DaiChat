@@ -5,14 +5,12 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from threading import Thread
-from typing import Annotated, TypeVar
+from typing import TypeVar
 
 import anyio
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent
 from pydantic_ai.models import DEFAULT_HTTP_TIMEOUT, Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
@@ -23,75 +21,24 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
 from pydantic_ai.usage import UsageLimits
 
-from src.core.turns import PatchOperation
 from src.infrastructure.config import (
-    BACKEND_MODS_PATH,
     FRONTEND_MODS_PATH,
     AppConfig,
     PlatformConfig,
     SessionSettings,
 )
-from src.infrastructure.mods import (
-    ModAccessError,
-    ModCatalog,
-    build_backend_catalog,
-    discover_frontend_mods,
-    expand_frontend_mods,
-)
+from src.infrastructure.mods import discover_frontend_mods, expand_frontend_mods
 
 CleanupArgument = TypeVar("CleanupArgument")
-_ASSEMBLER_INSTRUCTIONS = (
-    "Act as the information loader for the current turn. "
-    "The mods field is the current backend Mod tree, where every node has name, status, desc, info, and details. "
-    "Loaded nodes have status loaded, real info or NONE, and only direct children in details; loaded leaves have empty details. "
-    "Unloaded nodes have status unloaded, UNLOADED info and details, and disclose no descendants. "
-    "Discover relevant paths parent first: load a visible child, inspect the refreshed tree, then load its visible child; never request a hidden descendant. "
-    "Pass tool paths as JSON arrays of literal node names: [] selects a root; names are case-insensitive, including names containing / or looking numeric. Never use slash-delimited strings or numeric indexes. "
-    "Use load_backend_mod to load paths containing concrete, context-relevant settings for people, "
-    "locations, organizations, items, abilities, relationships, properties, constraints, conditions, "
-    "changes, exact names, values, rules, and distinctions. "
-    "Root Mods cannot be unloaded. Use drop_backend_mod conservatively for non-root parts only when their content is confirmed no longer needed; dropping a part also unloads its descendants. "
-    "Do not invent information and do not load unrelated material. "
-    "Set done=true only when the loaded tree has the information needed for the current turn; otherwise continue discovery."
-)
-_SCRIBER_INSTRUCTIONS = (
-    "Record the plot state comprehensively with precise, granular JSON Patch operations. "
-    "Capture supported details about characters and other entities, relationships, locations, "
-    "inventory and resources, physical and emotional conditions, goals, knowledge, secrets, "
-    "time, scenes, event progression, and numeric values. "
-    "Preserve existing state unless the conversation changes it, delete only explicitly invalidated data, "
-    "and never invent unsupported information."
-)
-
-
-class AssemblerContext(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    done: bool = False
-
-
-class ScriberPatchList(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    operations: tuple[Annotated[PatchOperation, Field(discriminator="op")], ...]
-
-
 @dataclass(frozen=True, slots=True)
 class StageAgents:
-    assembler: Agent[ModCatalog, AssemblerContext] | None
     chatter: Agent[None, str]
-    scriber: Agent[None, ScriberPatchList] | None
-    compactor: Agent[None, str] | None
-    assembler_limits: UsageLimits
     chatter_limits: UsageLimits
-    scriber_limits: UsageLimits
-    compactor_limits: UsageLimits
 
 
 @dataclass(slots=True)
 class TurnRuntime:
     stage_agents: StageAgents
-    backend_agents_enabled: bool = True
     frontend_mod_expansion: str = ""
     _close_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False, repr=False)
     _closed_operations: set[tuple[int, str]] = field(
@@ -198,26 +145,6 @@ def model_for(platform: PlatformConfig, model_name: str) -> Model:
             raise ModelConfigurationError(channel)
 
 
-def load_backend_mod(
-    context: RunContext[ModCatalog], backend_id: str, path: tuple[str, ...] = ()
-) -> str:
-    """Load one backend Mod part so it is exposed to all agents."""
-    try:
-        return context.deps.load(backend_id, path=path)
-    except ModAccessError as error:
-        raise ModelRetry(str(error)) from None
-
-
-def drop_backend_mod(
-    context: RunContext[ModCatalog], backend_id: str, path: tuple[str, ...] = ()
-) -> str:
-    """Drop one loaded backend Mod part so it is no longer exposed to agents."""
-    try:
-        return context.deps.drop(backend_id, path=path)
-    except ModAccessError as error:
-        raise ModelRetry(str(error)) from None
-
-
 def _thinking_settings(platform: PlatformConfig, thinking: str | bool) -> dict[str, str | bool]:
     if platform.channel.casefold() == "openai":
         efforts: dict[str | bool, str] = dict(OPENAI_REASONING_EFFORT_MAP)
@@ -229,84 +156,20 @@ def build_stage_agents(
     frontend_platform: PlatformConfig,
     frontend_model_name: str,
     frontend_thinking: str | bool = False,
-    backend_platform: PlatformConfig | None = None,
-    backend_model_name: str | None = None,
-    backend_thinking: str | bool = False,
-    backend_preset: str = "",
-    *,
-    backend_agents_enabled: bool = True,
 ) -> StageAgents:
     frontend_model = model_for(frontend_platform, frontend_model_name)
     allocated_models = [frontend_model]
     try:
-        if backend_agents_enabled:
-            compactor_settings = _thinking_settings(backend_platform or frontend_platform, backend_thinking)
-            backend_model = (
-                frontend_model
-                if backend_platform is None and backend_model_name is None
-                else model_for(
-                    backend_platform or frontend_platform,
-                    backend_model_name or frontend_model_name,
-                )
-            )
-            allocated_models.append(backend_model)
-        else:
-            backend_model = frontend_model
-            compactor_settings = _thinking_settings(frontend_platform, frontend_thinking)
-        chatter_settings = {**_thinking_settings(frontend_platform, frontend_thinking), "tool_choice": "none"}
+        chatter_settings = _thinking_settings(frontend_platform, frontend_thinking)
         return StageAgents(
-            assembler=(
-                Agent(
-                    backend_model,
-                    deps_type=ModCatalog,
-                    output_type=AssemblerContext,
-                    instructions=(backend_preset, _ASSEMBLER_INSTRUCTIONS),
-                    model_settings=compactor_settings,
-                    tools=(load_backend_mod, drop_backend_mod),
-                    toolsets=(),
-                )
-                if backend_agents_enabled
-                else None
-            ),
             chatter=Agent(
                 frontend_model,
                 deps_type=type(None),
                 output_type=str,
                 model_settings=chatter_settings,
                 retries=0,
-                tools=(),
-                toolsets=(),
             ),
-            scriber=(
-                Agent(
-                    backend_model,
-                    deps_type=type(None),
-                    output_type=ScriberPatchList,
-                    instructions=(backend_preset, _SCRIBER_INSTRUCTIONS),
-                    model_settings=compactor_settings,
-                    tools=(),
-                    toolsets=(),
-                )
-                if backend_agents_enabled
-                else None
-            ),
-            compactor=(
-                Agent(
-                    backend_model,
-                    deps_type=type(None),
-                    output_type=str,
-                    instructions=backend_preset,
-                    model_settings=compactor_settings,
-                    tools=(),
-                    toolsets=(),
-                )
-                if backend_agents_enabled
-                else None
-            ),
-            assembler_limits=UsageLimits(request_limit=64),
-            chatter_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
-            scriber_limits=UsageLimits(request_limit=64),
-            compactor_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+            chatter_limits=UsageLimits(request_limit=1),
         )
     except Exception:
         _close_models_sync(allocated_models)
@@ -315,17 +178,10 @@ def build_stage_agents(
 
 def build_runtime(
     config: AppConfig, settings: SessionSettings
-) -> tuple[TurnRuntime | None, ModCatalog]:
-    empty_catalog = ModCatalog((), {})
+) -> TurnRuntime | None:
     frontend_platform = config.platforms.get(settings.frontend.platform)
     if frontend_platform is None or not frontend_platform.api_key.strip():
-        return None, empty_catalog
-    if settings.backend_agents_enabled:
-        backend_platform = config.platforms.get(settings.backend.platform)
-        if backend_platform is None or not backend_platform.api_key.strip():
-            return None, empty_catalog
-    else:
-        backend_platform = None
+        return None
 
     stages: StageAgents | None = None
     try:
@@ -337,33 +193,13 @@ def build_runtime(
             frontend_platform=frontend_platform,
             frontend_model_name=settings.frontend.model or "",
             frontend_thinking=settings.frontend.thinking,
-            backend_platform=backend_platform,
-            backend_model_name=(
-                settings.backend.model if backend_platform is not None else None
+        )
+        frontend_mods = discover_frontend_mods(FRONTEND_MODS_PATH, placeholder_values)
+        return TurnRuntime(
+            stage_agents=stages,
+            frontend_mod_expansion=expand_frontend_mods(
+                frontend_mods, settings.frontend.mods
             ),
-            backend_thinking=settings.backend.thinking,
-            backend_preset=settings.backend.preset,
-            backend_agents_enabled=settings.backend_agents_enabled,
-        )
-        catalog = (
-            build_backend_catalog(
-                BACKEND_MODS_PATH, settings.backend.mods, placeholder_values
-            )
-            if settings.backend_agents_enabled
-            else empty_catalog
-        )
-        frontend_mods = discover_frontend_mods(
-            FRONTEND_MODS_PATH, placeholder_values
-        )
-        return (
-            TurnRuntime(
-                stage_agents=stages,
-                backend_agents_enabled=settings.backend_agents_enabled,
-                frontend_mod_expansion=expand_frontend_mods(
-                    frontend_mods, settings.frontend.mods
-                ),
-            ),
-            catalog,
         )
     except Exception:  # noqa: BLE001 - construction rollback must close any allocated provider
         if stages is not None:
@@ -379,9 +215,7 @@ async def _close_stage_agents(
         return
     await _close_models(
         (
-            agent.model
-            for agent in (stages.assembler, stages.chatter, stages.scriber, stages.compactor)
-            if agent is not None
+            stages.chatter.model,
         ),
         closed_operations,
     )

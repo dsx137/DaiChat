@@ -25,7 +25,6 @@ from src.infrastructure.config import (
     normalize_thinking,
     save_config,
 )
-from src.infrastructure.mods import ModCatalog
 from src.infrastructure.runtime import (
     TurnRuntime,
     _close_stage_agents,
@@ -37,6 +36,11 @@ from src.ui.settings import session_settings, settings_tabs
 
 
 class ThinkingSettingsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("src.ui.settings.FRONTEND_MODS_PATH", directory))
+        self.enterContext(patch("src.infrastructure.runtime.FRONTEND_MODS_PATH", directory))
+
     def test_normalize_and_format_thinking_levels(self) -> None:
         self.assertEqual(normalize_thinking("None"), False)
         self.assertEqual(normalize_thinking("none"), False)
@@ -79,31 +83,26 @@ class ThinkingSettingsTests(unittest.TestCase):
             config = AppConfig(
                 session=SessionSettings(
                     frontend=StageSettings(thinking=" FUTURE_LEVEL "),
-                    backend=StageSettings(thinking="None"),
                 )
             )
             save_config(config, path)
             loaded = load_config(path)
             self.assertEqual(loaded.session.frontend.thinking, "future_level")
-            self.assertEqual(loaded.session.backend.thinking, False)
 
             legacy_json = (
                 '{"platforms": {}, "session": {'
-                '"frontend": {"thinking": true}, '
-                '"backend": {"thinking": false}'
+                '"frontend": {"thinking": true}'
                 "}}"
             )
             path.write_text(legacy_json, encoding="utf-8")
             loaded_legacy = load_config(path)
             self.assertEqual(loaded_legacy.session.frontend.thinking, True)
-            self.assertEqual(loaded_legacy.session.backend.thinking, False)
 
     def test_session_settings_and_tabs_support_arbitrary_thinking(self) -> None:
         config = AppConfig(
             platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])},
             session=SessionSettings(
                 frontend=StageSettings(thinking="future_level"),
-                backend=StageSettings(thinking=False),
             ),
         )
 
@@ -111,14 +110,9 @@ class ThinkingSettingsTests(unittest.TestCase):
         frontend_thinking_widget = next(
             w for w in tabs[0].inputs if w.id == "frontend_thinking"
         )
-        backend_thinking_widget = next(
-            w for w in tabs[1].inputs if w.id == "backend_thinking"
-        )
 
         self.assertIsInstance(frontend_thinking_widget, TextInput)
-        self.assertIsInstance(backend_thinking_widget, TextInput)
         self.assertEqual(frontend_thinking_widget.initial, "future_level")
-        self.assertEqual(backend_thinking_widget.initial, "None")
 
         from_ui = session_settings(
             config,
@@ -126,13 +120,9 @@ class ThinkingSettingsTests(unittest.TestCase):
                 "frontend_platform": "primary",
                 "frontend_model": "model-a",
                 "frontend_thinking": " FUTURE_LEVEL ",
-                "backend_platform": "primary",
-                "backend_model": "model-a",
-                "backend_thinking": "None",
             },
         )
         self.assertEqual(from_ui.frontend.thinking, "future_level")
-        self.assertEqual(from_ui.backend.thinking, False)
 
     def test_update_settings_saves_arbitrary_normalized_thinking(self) -> None:
         config = AppConfig(
@@ -185,7 +175,6 @@ class ThinkingSettingsTests(unittest.TestCase):
             "frontend_platform": "primary",
             "frontend_model": "model-a",
             "frontend_thinking": " FUTURE_LEVEL ",
-            "backend_thinking": "None",
         }
 
         with (
@@ -223,8 +212,8 @@ class ThinkingSettingsTests(unittest.TestCase):
                 frontend_model_name="gpt-5",
                 frontend_thinking="max",
             )
-        runtime = TurnRuntime(stage_agents=stages, backend_agents_enabled=False)
-        session = ChatSession("Tester", streaming=False, runtime=runtime, catalog=ModCatalog((), {}))
+        runtime = TurnRuntime(stage_agents=stages)
+        session = ChatSession("Tester", streaming=False, runtime=runtime)
 
         async def run_failing_generation() -> None:
             with self.assertRaises(ProviderError) as raised:

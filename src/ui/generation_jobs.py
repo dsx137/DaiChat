@@ -7,6 +7,7 @@ from typing import Literal, Protocol, assert_never, runtime_checkable
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import anyio
+from chainlit.logger import logger
 
 from src.core.chat import (
     Attachment,
@@ -173,15 +174,15 @@ class GenerationJob:
             finally:
                 await stream.aclose()
         except ProviderError as error:
-            await self._finish(
-                GenerationResult("failed", ProviderError(error_message(error)))
-            )
+            logger.exception("Model generation failed: %s", error_message(error))
+            await self._finish(GenerationResult("failed", error))
         except anyio.get_cancelled_exc_class():
             await self._finish(GenerationResult("cancelled"))
         except Exception as error:
-            await self._finish(
-                GenerationResult("failed", ProviderError(error_message(error)))
-            )
+            logger.exception("Model generation failed: %s", error_message(error))
+            provider_error = ProviderError(str(error).strip() or type(error).__name__)
+            provider_error.__cause__ = error
+            await self._finish(GenerationResult("failed", provider_error))
         else:
             await self._finish(GenerationResult("succeeded"))
 

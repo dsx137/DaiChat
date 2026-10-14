@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -12,11 +10,7 @@ from src.core.messages import Attachment, Message, Role
 from src.core.turns import (
     AssistantTurn,
     Conversation,
-    JsonObject,
-    ModReference,
-    PostTurnSnapshot,
     RawTurn,
-    Summary,
     TurnId,
     UserTurn,
 )
@@ -44,20 +38,13 @@ class CurrentUserInput:
 
 
 @dataclass(frozen=True, slots=True)
-class BackendProjectionContext:
-    mods: list[JsonObject]
-    state: JsonObject
-
-
-@dataclass(frozen=True, slots=True)
 class ProjectionInput:
     conversation: Conversation
     preset: str
     default_nickname: str
     current_user: CurrentUserInput
-    frontend_mod_expansion: str
-    backend_context: BackendProjectionContext
     timestamp: datetime
+    frontend_mod_expansion: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,11 +62,6 @@ class PromptProjection:
 @dataclass(frozen=True, slots=True)
 class TransactionSnapshot:
     raw_history: tuple[RawTurn, ...]
-    summary: Summary | None
-    compacted_boundary_state: JsonObject | None
-    compacted_boundary_mods: tuple[ModReference, ...] | None
-    state: JsonObject
-    snapshots: tuple[PostTurnSnapshot, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,21 +105,7 @@ def project_prompt(input: ProjectionInput) -> PromptProjection:
     expanded_preset = input.preset.replace("{mod}", input.frontend_mod_expansion)
     preset = parse_preset(expanded_preset, input.default_nickname)
     system = preset.system
-    backend_context = json.dumps(
-        {
-            "mods": input.backend_context.mods,
-            "state": input.backend_context.state,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-    system = "\n\n".join((system, backend_context)).strip()
     history = list(preset.messages)
-    if input.conversation.summary is not None:
-        history.append(
-            Message(Role.SYSTEM, strip_provider_content(input.conversation.summary.content))
-        )
     history.extend(_retained_history(input.conversation.raw_history))
     current = Message(
         Role.USER,
@@ -157,21 +125,11 @@ def snapshot_transaction(
 ) -> TransactionSnapshot:
     return TransactionSnapshot(
         raw_history=_copy_raw_history(conversation.raw_history),
-        summary=deepcopy(conversation.summary),
-        compacted_boundary_state=deepcopy(conversation.compacted_boundary_state),
-        compacted_boundary_mods=conversation.compacted_boundary_mods,
-        state=deepcopy(conversation.state),
-        snapshots=deepcopy(tuple(conversation.snapshots)),
     )
 
 
 def restore_transaction(conversation: Conversation, snapshot: TransactionSnapshot) -> None:
     conversation.replace_raw_history(_copy_raw_history(snapshot.raw_history))
-    conversation.summary = deepcopy(snapshot.summary)
-    conversation.compacted_boundary_state = deepcopy(snapshot.compacted_boundary_state)
-    conversation.compacted_boundary_mods = snapshot.compacted_boundary_mods
-    conversation.state = deepcopy(snapshot.state)
-    conversation.snapshots = list(deepcopy(snapshot.snapshots))
 
 
 def strip_provider_content(content: str) -> str:

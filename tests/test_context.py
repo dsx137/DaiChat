@@ -1,14 +1,21 @@
 from __future__ import annotations
 
-import json
 import unittest
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+from unittest.mock import PropertyMock, patch
+
+import anyio
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from src.core.chat import ChatSession
 from src.core.context import (
-    BackendProjectionContext,
     CurrentUserInput,
+    ContextContractError,
     ProjectionInput,
     project_prompt,
     restore_transaction,
@@ -16,12 +23,10 @@ from src.core.context import (
     strip_provider_content,
 )
 from src.core.messages import Attachment, Message, Role
+from src.infrastructure.runtime import StageAgents, TurnRuntime
 from src.core.turns import (
     AssistantTurn,
     Conversation,
-    ModReference,
-    SetOperation,
-    Summary,
     TurnId,
     UserTurn,
 )
@@ -32,6 +37,43 @@ def make_session() -> ChatSession:
 
 
 class CurrentPromptCharacterizationTests(unittest.TestCase):
+    def test_reconfigure_closes_previous_runtime_and_updates_frontend_settings(self) -> None:
+        # Given
+        async def stream_function(
+            _messages: list[ModelMessage], _info: AgentInfo
+        ) -> AsyncIterator[str]:
+            yield "reply"
+
+        previous = TurnRuntime(StageAgents(
+            Agent(FunctionModel(stream_function=stream_function)), UsageLimits()
+        ))
+        replacement = TurnRuntime(StageAgents(
+            Agent(FunctionModel(stream_function=stream_function)), UsageLimits()
+        ))
+        session = ChatSession("Default", streaming=False, runtime=previous)
+        session.load_preset("system:\nOLD\n\nuser_send:\nOLD[{prompt}]")
+
+        async def reconfigure() -> None:
+            # When
+            await session.reconfigure(
+                replacement, True,
+                "system:\nNEW\n\nuser:\nEXAMPLE\n\nuser_send:\nNEW[{prompt}]",
+            )
+            # Then
+            self.assertTrue(previous._closed)
+            self.assertIs(session.runtime, replacement)
+            self.assertFalse(replacement._closed)
+            self.assertTrue(session.streaming)
+            self.assertEqual(session.system, "NEW")
+            self.assertEqual(
+                [(message.role, message.content) for message in session.preset],
+                [(Role.USER, "EXAMPLE")],
+            )
+            self.assertEqual(session.user_send, "NEW[{prompt}]")
+            await session.aclose()
+
+        anyio.run(reconfigure)
+
     def test_load_preset_parses_system_preset_messages_and_user_send(self) -> None:
         session = make_session()
         preset = (
@@ -59,6 +101,20 @@ class FakePydanticToolMessage:
 
 
 class DeterministicProjectionTests(unittest.TestCase):
+    def test_projection_and_transaction_reject_non_narrative_history(self) -> None:
+        # Given
+        conversation = Conversation()
+        with patch.object(Conversation, "raw_history", new_callable=PropertyMock) as history:
+            history.return_value = (FakePydanticToolMessage("tool"),)
+            # When / Then
+            with self.assertRaises(ContextContractError):
+                snapshot_transaction(conversation)
+            with self.assertRaises(ContextContractError):
+                project_prompt(ProjectionInput(
+                    conversation=conversation, preset="", default_nickname="Default",
+                    current_user=CurrentUserInput("CURRENT"), timestamp=datetime(2026, 10, 10),
+                ))
+
     def test_project_prompt_strips_hidden_and_thinking_preset_sections(self) -> None:
         conversation = Conversation()
         input = ProjectionInput(
@@ -70,14 +126,12 @@ class DeterministicProjectionTests(unittest.TestCase):
             ),
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
-            frontend_mod_expansion="",
-            backend_context=BackendProjectionContext([], {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
         projection = project_prompt(input)
 
-        self.assertEqual(projection.system, 'SYSTEM\n\n{"mods":[],"state":{}}')
+        self.assertEqual(projection.system, "SYSTEM")
         self.assertEqual(
             [(message.role, message.content) for message in projection.history],
             [(Role.USER, "PRESET USER"), (Role.ASSISTANT, "PRESET ASSISTANT")],
@@ -92,8 +146,6 @@ class DeterministicProjectionTests(unittest.TestCase):
             preset="",
             default_nickname="Default",
             current_user=CurrentUserInput("CURRENT"),
-            frontend_mod_expansion="",
-            backend_context=BackendProjectionContext([], {}),
             timestamp=datetime(2026, 8, 21, 12, 34, 56),
         )
 
@@ -112,70 +164,15 @@ class DeterministicProjectionTests(unittest.TestCase):
 
         conversation.replace_raw_history(())
         restore_transaction(conversation, transaction)
+        self.assertEqual(
+            conversation.raw_history,
+            (UserTurn(turn_id, "HISTORICAL USER", (attachment,)), AssistantTurn(turn_id, "ASSISTANT")),
+        )
         self.assertIs(conversation.raw_history[0].attachments[0], attachment)
         conversation.replace_raw_history(())
 
         self.assertEqual(transaction.raw_history[0].attachments, (attachment,))
         self.assertIs(transaction.raw_history[0].attachments[0], attachment)
-
-    def test_project_prompt_exposes_mod_tree_and_state(self) -> None:
-        mods = [
-            {
-                "name": "Root",
-                "status": "loaded",
-                "desc": "Root description",
-                "info": "root info",
-                "details": [
-                    {
-                        "name": "Child",
-                        "status": "unloaded",
-                        "desc": "Child description",
-                        "info": "UNLOADED",
-                        "details": "UNLOADED",
-                    }
-                ],
-            }
-        ]
-        projection = project_prompt(
-            ProjectionInput(
-                conversation=Conversation(),
-                preset="",
-                default_nickname="Default",
-                current_user=CurrentUserInput("CURRENT"),
-                frontend_mod_expansion="",
-                backend_context=BackendProjectionContext(mods, {"scene": {"location": "dock"}}),
-                timestamp=datetime(2026, 8, 21, 12, 34, 56),
-            )
-        )
-
-        payload = json.loads(projection.system)
-        self.assertEqual(payload["mods"], mods)
-        self.assertEqual(payload["state"], {"scene": {"location": "dock"}})
-
-    def test_transaction_snapshot_restores_mod_references(self) -> None:
-        conversation = Conversation(lambda: TurnId("turn-1"))
-        turn_id = conversation.append_user("USER")
-        conversation.append_assistant(turn_id, "ASSISTANT")
-        before = (ModReference("Root", ("Child",)),)
-        conversation.record_snapshot(turn_id, before)
-        transaction = snapshot_transaction(conversation)
-
-        conversation.record_snapshot(turn_id, (ModReference("Other"),))
-        restore_transaction(conversation, transaction)
-
-        self.assertEqual(conversation.current_mods(), before)
-
-    def test_new_snapshot_without_mods_retains_previous_loaded_paths(self) -> None:
-        turn_ids = iter((TurnId("turn-1"), TurnId("turn-2")))
-        conversation = Conversation(turn_ids.__next__)
-        first = conversation.append_user("FIRST")
-        conversation.append_assistant(first, "REPLY")
-        loaded = (ModReference("Root"),)
-        conversation.record_snapshot(first, loaded)
-        second = conversation.append_user("SECOND")
-        conversation.append_assistant(second, "REPLY")
-
-        self.assertEqual(conversation.current_mods(), loaded)
 
     def test_strip_provider_content_removes_closed_and_open_hidden_templates(self) -> None:
         closed = 'keep<template id="hiddenContent-closed">secret</template>after'

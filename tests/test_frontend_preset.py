@@ -11,7 +11,6 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from src.infrastructure.config import AppConfig, PlatformConfig, SessionSettings, StageSettings
-from src.infrastructure.mods import ModCatalog
 from src.infrastructure.runtime import TurnRuntime, build_stage_agents
 from src.ui.handlers import _session_for
 
@@ -33,13 +32,13 @@ class FrontendPresetTests(unittest.TestCase):
         model = OpenAIChatModel("gpt-5", provider=OpenAIProvider(openai_client=client))
         platform = PlatformConfig(api_key="test", models=["gpt-5"])
         with patch("src.infrastructure.runtime.model_for", return_value=model):
-            stages = build_stage_agents(platform, "gpt-5", backend_agents_enabled=False)
-        runtime = TurnRuntime(stages, backend_agents_enabled=False)
+            stages = build_stage_agents(platform, "gpt-5")
+        runtime = TurnRuntime(stages)
         settings = SessionSettings(frontend=StageSettings(
             platform="test", model="gpt-5", streaming=False,
             preset="system:\nSYS_MARKER\n\nuser:\nUSER_MARKER\n\nassistant:\nASSISTANT_MARKER\n\nuser_send:\nWRAP[{prompt}]",
-        ), backend_agents_enabled=False)
-        with patch("src.ui.handlers.build_runtime", return_value=(runtime, ModCatalog((), {}))):
+        ))
+        with patch("src.ui.handlers.build_runtime", return_value=runtime):
             session = _session_for(AppConfig(), settings)
 
         async def generate() -> None:

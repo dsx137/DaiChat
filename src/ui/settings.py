@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Literal
 
 from chainlit.input_widget import MultiSelect, Select, Switch, Tab, TextInput
 
 from src.core.turns import JsonObject, JsonValue
 from src.infrastructure.config import (
-    BACKEND_MODS_PATH,
     FRONTEND_MODS_PATH,
     AppConfig,
     SessionSettings,
@@ -73,18 +71,8 @@ def session_settings(
         preset=str(source["frontend_preset"] or ""),
         mods=list(source["frontend_mods"] or []),
     )
-    backend = StageSettings(
-        platform=str(source["backend_platform"] or ""),
-        model=source["backend_model"] or None,
-        thinking=normalize_thinking(source["backend_thinking"]),
-        streaming=bool(source["backend_streaming"]),
-        preset=str(source["backend_preset"] or ""),
-        mods=list(source["backend_mods"] or []),
-    )
     return SessionSettings(
         frontend=_resolved_stage(config, frontend),
-        backend=_resolved_stage(config, backend),
-        backend_agents_enabled=bool(source["backend_agents_enabled"]),
         nickname=str(source["nickname"] or "Assistant"),
     )
 
@@ -97,36 +85,23 @@ def settings_tabs(
 ) -> list[Tab]:
     settings = session_settings(config, values)
     frontend_models = model_choices(config, settings.frontend.platform)
-    backend_models = model_choices(config, settings.backend.platform)
     frontend_mods = sorted(discover_frontend_mods(FRONTEND_MODS_PATH, {}))
-    backend_mods = _file_names(BACKEND_MODS_PATH)
     frontend_inputs = _stage_inputs(
         "frontend", "前端", settings.frontend, config, frontend_models, frontend_mods
     )
-    backend_inputs = _stage_inputs(
-        "backend", "后端", settings.backend, config, backend_models, backend_mods
-    )
     return [
-        Tab(id="frontend", label="前台配置", inputs=frontend_inputs),
-        Tab(id="backend", label="后台配置", inputs=backend_inputs),
+        Tab(id="frontend", label="预设配置", inputs=frontend_inputs),
         platform_tab(config, values, reset=reset_platform),
         Tab(
-            id="backend_agents",
+            id="session",
             label="其他配置",
-            inputs=[
-                TextInput(id="nickname", label="昵称", initial=settings.nickname),
-                Switch(
-                    id="backend_agents_enabled",
-                    label="启用后端 Agent",
-                    initial=settings.backend_agents_enabled,
-                )
-            ],
+            inputs=[TextInput(id="nickname", label="昵称", initial=settings.nickname)],
         ),
     ]
 
 
 def _stage_inputs(
-    prefix: Literal["frontend", "backend"],
+    prefix: Literal["frontend"],
     label: str,
     settings: StageSettings,
     config: AppConfig,
@@ -185,13 +160,6 @@ def _session_defaults(config: AppConfig) -> JsonObject:
         "frontend_streaming": settings.frontend.streaming,
         "frontend_preset": settings.frontend.preset,
         "frontend_mods": settings.frontend.mods,
-        "backend_agents_enabled": settings.backend_agents_enabled,
-        "backend_platform": settings.backend.platform,
-        "backend_model": settings.backend.model,
-        "backend_thinking": format_thinking(settings.backend.thinking),
-        "backend_streaming": settings.backend.streaming,
-        "backend_preset": settings.backend.preset,
-        "backend_mods": settings.backend.mods,
     }
 
 
@@ -210,9 +178,3 @@ def _resolved_stage(config: AppConfig, settings: StageSettings) -> StageSettings
         return settings.model_copy(update={"platform": "", "model": None})
     platform, model = selected
     return settings.model_copy(update={"platform": platform, "model": model})
-
-
-def _file_names(directory: Path) -> list[str]:
-    if not directory.exists():
-        return []
-    return [path.name for path in sorted(directory.iterdir()) if path.is_file()]

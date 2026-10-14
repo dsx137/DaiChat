@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import AsyncIterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +17,10 @@ from src.ui.generation_jobs import GenerationJobs, GenerationRequest, Generation
 
 
 class SessionReconnectIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("src.ui.settings.FRONTEND_MODS_PATH", directory))
+
     def test_live_callback_consumes_terminal_result_by_session_id(self) -> None:
         class Session(ChatSession):
             def __init__(self) -> None:
@@ -95,7 +101,6 @@ class SessionReconnectIntegrationTests(unittest.TestCase):
             ) -> AsyncIterator[StreamEvent]:
                 del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
                 self.calls += 1
-                yield StreamEvent.step_start("provider")
                 await self.release.wait()
                 yield StreamEvent.text("reply")
 
@@ -106,8 +111,6 @@ class SessionReconnectIntegrationTests(unittest.TestCase):
             job = jobs.start(session, request, "reconnect-session")
             assert job is not None
             first_subscriber = job.subscribe()
-            self.assertEqual((await anext(first_subscriber)).kind, "step_start")
-
             user_session = MagicMock()
             values: dict[str, ChatSession | bool | GenerationResult | str | None] = {
                 "session": session,

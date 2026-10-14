@@ -14,9 +14,9 @@ from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import UsageLimits
 
-from src.core.chat import Attachment, ChatSession, ProviderError, StreamEvent
+from src.core.chat import Attachment, ChatSession, INTERRUPTED, ProviderError, StreamEvent
 from src.core.commands import GenerationIntent
-from src.core.turns import Conversation, TurnId, UserTurn
+from src.core.turns import AssistantTurn, Conversation, TurnId, UserTurn
 from src.infrastructure.runtime import StageAgents, TurnRuntime
 from src.ui import chat as ui
 from src.ui import generation
@@ -34,6 +34,7 @@ class FakeMessage:
         self.content = kwargs.get("content", "")
         self.type = kwargs.get("type", "")
         self.actions = []
+        self.elements = []
         self.remove = AsyncMock()
         self.update = AsyncMock()
         self.send = AsyncMock(side_effect=lambda: sent_messages.append(self))
@@ -61,6 +62,166 @@ class UnexpectedProducerError(Exception):
 
 
 class GenerationContractTests(unittest.TestCase):
+    def test_request_staging_waits_for_lifecycle_mutation(self) -> None:
+        session = ChatSession("Tester", streaming=False)
+        staged = anyio.Event()
+
+        async def drive() -> None:
+            async def stage() -> None:
+                await session.stage_user_request("hello", [])
+                staged.set()
+
+            async with anyio.create_task_group() as task_group:
+                async with session._lifecycle_lock:
+                    task_group.start_soon(stage)
+                    await anyio.sleep(0)
+                    self.assertEqual(session.conversation.raw_history, ())
+                    self.assertFalse(staged.is_set())
+                await staged.wait()
+
+        anyio.run(drive)
+        self.assertEqual(session.conversation.messages()[0].content, "hello")
+
+    def test_staged_request_cancel_after_text_keeps_interrupted_reply(self) -> None:
+        started = anyio.Event()
+
+        async def stream_function(*_args: object) -> AsyncIterator[str]:
+            yield "partial"
+            started.set()
+            await anyio.sleep_forever()
+
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=TurnRuntime(
+                stage_agents=StageAgents(
+                    chatter=Agent(FunctionModel(stream_function=stream_function)),
+                    chatter_limits=UsageLimits(),
+                )
+            ),
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        async def drive() -> None:
+            async def consume() -> None:
+                await _collect_events(session, staged_turn_id=turn_id)
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                session.cancel()
+
+        anyio.run(drive)
+        self.assertEqual(
+            session.conversation.raw_history,
+            (
+                UserTurn(turn_id, "hello"),
+                AssistantTurn(turn_id, f"partial{INTERRUPTED}"),
+            ),
+        )
+
+    def test_staged_request_failure_after_text_discards_partial_reply(self) -> None:
+        async def stream_function(*_args: object) -> AsyncIterator[str]:
+            yield "partial"
+            raise ProviderError("provider failed")
+
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=TurnRuntime(
+                stage_agents=StageAgents(
+                    chatter=Agent(FunctionModel(stream_function=stream_function)),
+                    chatter_limits=UsageLimits(),
+                )
+            ),
+        )
+        turn_id = anyio.run(lambda: session.stage_user_request("hello", []))
+
+        with self.assertRaises(ProviderError):
+            anyio.run(lambda: _collect_events(session, staged_turn_id=turn_id))
+
+        self.assertEqual(
+            session.conversation.raw_history,
+            (UserTurn(turn_id, "hello"),),
+        )
+
+    def test_continuation_cancel_after_text_keeps_interrupted_extension(self) -> None:
+        started = anyio.Event()
+
+        async def stream_function(*_args: object) -> AsyncIterator[str]:
+            yield " continuation"
+            started.set()
+            await anyio.sleep_forever()
+
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=TurnRuntime(
+                stage_agents=StageAgents(
+                    chatter=Agent(FunctionModel(stream_function=stream_function)),
+                    chatter_limits=UsageLimits(),
+                )
+            ),
+        )
+        turn_id = session.conversation.append_user("hello")
+        session.conversation.append_assistant(turn_id, "reply")
+
+        async def drive() -> None:
+            async def consume() -> None:
+                await _collect_events(
+                    session, continuing=True, continuation_turn_id=turn_id
+                )
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                session.cancel()
+
+        anyio.run(drive)
+        self.assertEqual(
+            session.conversation.raw_history,
+            (
+                UserTurn(turn_id, "hello"),
+                AssistantTurn(turn_id, f"reply continuation{INTERRUPTED}"),
+            ),
+        )
+
+    def test_stream_can_be_closed_by_a_different_task(self) -> None:
+        yielded = anyio.Event()
+        closed = anyio.Event()
+
+        async def stream_function(*_args: object) -> AsyncIterator[str]:
+            yield "reply"
+            await closed.wait()
+
+        session = ChatSession(
+            "Tester",
+            streaming=True,
+            runtime=TurnRuntime(
+                stage_agents=StageAgents(
+                    chatter=Agent(FunctionModel(stream_function=stream_function)),
+                    chatter_limits=UsageLimits(),
+                )
+            ),
+        )
+
+        async def drive() -> None:
+            stream = session._events("hello", [])
+
+            async def advance() -> None:
+                event = await anext(stream)
+                self.assertEqual(event.kind, "text")
+                yielded.set()
+                await closed.wait()
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(advance)
+                await yielded.wait()
+                await stream.aclose()
+                closed.set()
+
+        anyio.run(drive)
+
     def test_cancelled_reservation_never_starts_provider(self) -> None:
         entered = False
 
@@ -764,7 +925,7 @@ class GenerationContractTests(unittest.TestCase):
                 continuation_turn_id: TurnId | None = None,
             ) -> AsyncIterator[StreamEvent]:
                 del prompt, attachments, continuing, replacement_turn_id, continuation_turn_id
-                yield StreamEvent.step_start("provider")
+                yield StreamEvent.text("provider started")
                 await released.wait()
                 yield StreamEvent.text("reply")
                 provider_finished.set()
@@ -774,7 +935,7 @@ class GenerationContractTests(unittest.TestCase):
             job = GenerationJob(Provider(), request)
             job.start()
             subscriber = job.subscribe()
-            self.assertEqual((await anext(subscriber)).kind, "step_start")
+            self.assertEqual((await anext(subscriber)).content, "provider started")
             await subscriber.aclose()
             released.set()
             result = await job.wait()
@@ -868,16 +1029,9 @@ class GenerationContractTests(unittest.TestCase):
         async def exercise() -> tuple[GenerationResult, GenerationJob]:
             runtime = TurnRuntime(
                 stage_agents=StageAgents(
-                    assembler=None,
                     chatter=Agent(FunctionModel(stream_function=stream_function)),
-                    scriber=None,
-                    compactor=None,
-                    assembler_limits=UsageLimits(),
                     chatter_limits=UsageLimits(),
-                    scriber_limits=UsageLimits(),
-                    compactor_limits=UsageLimits(),
                 ),
-                backend_agents_enabled=False,
             )
             session = ChatSession("Tester", streaming=True, runtime=runtime)
             job = GenerationJob(session, GenerationRequest("prompt", (), False))
@@ -1081,3 +1235,22 @@ class GenerationContractTests(unittest.TestCase):
         anyio.run(exercise)
         self.assertEqual(values["message_blocks"], [user_block])
         reply_message.remove.assert_awaited_once()
+
+
+async def _collect_events(
+    session: ChatSession,
+    *,
+    continuing: bool = False,
+    continuation_turn_id: TurnId | None = None,
+    staged_turn_id: TurnId | None = None,
+) -> list[StreamEvent]:
+    return [
+        event
+        async for event in session.events(
+            "hello",
+            [],
+            continuing=continuing,
+            continuation_turn_id=continuation_turn_id,
+            staged_turn_id=staged_turn_id,
+        )
+    ]

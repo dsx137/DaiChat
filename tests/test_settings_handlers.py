@@ -22,6 +22,11 @@ from src.ui.settings import settings_tabs
 
 
 class SettingsHandlerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("src.ui.settings.FRONTEND_MODS_PATH", directory))
+        self.enterContext(patch("src.infrastructure.runtime.FRONTEND_MODS_PATH", directory))
+
     def test_platform_settings_treats_empty_text_inputs_as_blank(self) -> None:
         values = {
             "admin_action": "add",
@@ -123,10 +128,9 @@ class SettingsHandlerTests(unittest.TestCase):
         self.assertEqual(
             [(tab.id, tab.label) for tab in tabs],
             [
-                ("frontend", "前台配置"),
-                ("backend", "后台配置"),
+                ("frontend", "预设配置"),
                 ("platform", "平台管理"),
-                ("backend_agents", "其他配置"),
+                ("session", "其他配置"),
             ],
         )
         self.assertEqual(
@@ -137,35 +141,20 @@ class SettingsHandlerTests(unittest.TestCase):
                 "frontend_thinking",
                 "frontend_streaming",
                 "frontend_preset",
-                "frontend_mods",
             },
         )
-        self.assertEqual(
-            {widget.id for widget in tabs[1].inputs},
-            {
-                "backend_platform",
-                "backend_model",
-                "backend_thinking",
-                "backend_streaming",
-                "backend_preset",
-                "backend_mods",
-            },
-        )
-        self.assertEqual(
-            {widget.id for widget in tabs[3].inputs},
-            {"nickname", "backend_agents_enabled"},
-        )
+        self.assertEqual({widget.id for widget in tabs[2].inputs}, {"nickname"})
 
     def test_platform_tab_exposes_add_edit_and_delete_controls(self) -> None:
         config = AppConfig(
             platforms={"primary": PlatformConfig(api_key="key", models=["model-a"])}
         )
 
-        add_tab = settings_tabs(config, {"admin_action": "add"})[2]
+        add_tab = settings_tabs(config, {"admin_action": "add"})[1]
         delete_tab = settings_tabs(
             config,
             {"admin_action": "delete", "admin_platform": "primary"},
-        )[2]
+        )[1]
 
         self.assertEqual(add_tab.id, "platform")
         self.assertTrue(
@@ -248,7 +237,6 @@ class SettingsHandlerTests(unittest.TestCase):
                 "admin_api_key": "key",
                 "frontend_platform": "primary",
                 "frontend_model": "model-a",
-                "backend_agents_enabled": False,
                 "nickname": "Tester",
             }
             user_session = MagicMock()

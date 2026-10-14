@@ -57,17 +57,10 @@ class _FakeStep:
 
 
 class ChainlitTraceTests(unittest.TestCase):
-    def test_render_events_streams_each_trace_into_named_chainlit_step(self) -> None:
+    def test_render_events_streams_thinking_before_text(self) -> None:
         async def events():
-            yield StreamEvent.step_start("Assembler")
-            yield StreamEvent.step_output(
-                "Agent: Assembler\nInput:\nassembler-input\nFinal output:\nassembled"
-            )
+            yield StreamEvent.thinking("thinking")
             yield StreamEvent.text("reply")
-            yield StreamEvent.step_start("Scriber")
-            yield StreamEvent.step_output(
-                "Agent: Scriber\nInput:\nscriber-input\nFinal output:\nscribed"
-            )
 
         async def run() -> None:
             _FakeStep.created = []
@@ -76,28 +69,13 @@ class ChainlitTraceTests(unittest.TestCase):
             with patch("src.ui.chat.cl.Step", _FakeStep):
                 await render_events(events(), block)
 
-            self.assertEqual([step.kwargs for step in _FakeStep.created], [
-                {
-                    "name": "Assembler",
-                    "type": "tool",
-                    "show_input": False,
-                    "default_open": True,
-                },
-                {
-                    "name": "Scriber",
-                    "type": "tool",
-                    "show_input": False,
-                    "default_open": True,
-                },
-            ])
+            self.assertEqual(
+                [step.kwargs for step in _FakeStep.created],
+                [{"name": "思考", "type": "llm", "show_input": False}],
+            )
             self.assertEqual(
                 [step.tokens for step in _FakeStep.created],
-                [
-                    [
-                        "Agent: Assembler\nInput:\nassembler-input\nFinal output:\nassembled"
-                    ],
-                    ["Agent: Scriber\nInput:\nscriber-input\nFinal output:\nscribed"],
-                ],
+                [["thinking"]],
             )
             self.assertTrue(all(step.closed for step in _FakeStep.created))
             self.assertEqual(message.tokens, ["reply"])

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import chainlit as cl
 from chainlit.chat_context import chat_context
+from chainlit.config import config as chainlit_config
 from chainlit.context import context
+from chainlit.logger import logger
 
 from src.core.chat import ChatSession
 from src.core.commands import CONTINUE_PROMPT, GenerationIntent, process_command
@@ -87,10 +91,9 @@ async def update_settings(values: JsonObject) -> None:
     settings = session_settings(config, values)
     current_session = cl.user_session.get("session")
     if isinstance(current_session, ChatSession):
-        runtime, catalog = build_runtime(config, settings)
+        runtime = build_runtime(config, settings)
         await current_session.reconfigure(
             runtime,
-            catalog,
             settings.frontend.streaming,
             settings.frontend.preset,
         )
@@ -105,7 +108,26 @@ async def update_settings(values: JsonObject) -> None:
     await cl.ChatSettings(settings_tabs(config)).refresh()
 
 
-@cl.on_message
+def _on_message_with_guard(
+    handler: Callable[[cl.Message], Awaitable[None]],
+) -> Callable[[cl.Message], Awaitable[None]]:
+    cl.on_message(handler)
+    registered = chainlit_config.code.on_message
+    assert registered is not None
+
+    async def guarded(message: cl.Message | None) -> None:
+        if message is None:
+            logger.warning("Rejected edit for a missing message")
+            await ui.toast("消息已失效，请刷新聊天后重试，或重新发送消息。", "error")
+            return
+        await registered(message)
+
+    # Chainlit 2.11.1 dereferences message.id before user callbacks, so guard its internal hook.
+    chainlit_config.code.on_message = guarded
+    return handler
+
+
+@_on_message_with_guard
 async def handle_message(message: cl.Message) -> None:
     prompt = (message.content or "").strip()
     attachments = ui.image_attachments(message.elements)
@@ -209,12 +231,11 @@ async def end_chat() -> None:
 
 
 def _session_for(config: AppConfig, settings: SessionSettings) -> ChatSession:
-    runtime, catalog = build_runtime(config, settings)
+    runtime = build_runtime(config, settings)
     session = ChatSession(
         settings.nickname or DEFAULT_NICKNAME,
         settings.frontend.streaming,
         runtime=runtime,
-        catalog=catalog,
     )
     session.load_preset(settings.frontend.preset)
     return session
@@ -225,7 +246,7 @@ def _settings_draft(
 ) -> tuple[str, str, str, str | None]:
     return (
         settings.frontend.platform,
-        settings.backend.platform,
+        "",
         platform.action,
         platform.platform,
     )

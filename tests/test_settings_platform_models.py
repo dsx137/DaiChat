@@ -29,7 +29,7 @@ class SettingsPlatformModelTests(unittest.TestCase):
             ("secondary", "secondary-model"),
         )
 
-    def test_valid_shared_model_is_retained_for_changed_platform(self) -> None:
+    def test_valid_shared_model_is_retained_for_frontend_platform(self) -> None:
         config = AppConfig(
             platforms={
                 "primary": PlatformConfig(models=["shared-model"]),
@@ -39,11 +39,11 @@ class SettingsPlatformModelTests(unittest.TestCase):
 
         settings = session_settings(
             config,
-            {"backend_platform": "secondary", "backend_model": "shared-model"},
+            {"frontend_platform": "secondary", "frontend_model": "shared-model"},
         )
 
         self.assertEqual(
-            (settings.backend.platform, settings.backend.model),
+            (settings.frontend.platform, settings.frontend.model),
             ("secondary", "shared-model"),
         )
 
@@ -56,7 +56,7 @@ class SettingsPlatformModelTests(unittest.TestCase):
         )
         session_values = {
             "config": config,
-            "settings_draft": ("primary", "primary", "edit", "primary"),
+            "settings_draft": ("primary", "", "edit", "primary"),
         }
         user_session = MagicMock()
         user_session.get.side_effect = lambda key, default=None: session_values.get(
